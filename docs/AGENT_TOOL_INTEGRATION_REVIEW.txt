@@ -1,0 +1,639 @@
+
+==============================================================================
+MODULE IMPORTS AND CONFIGURATION
+==============================================================================
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tool-calling harness for any OpenAI-compatible model endpoint.
+
+Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. The model
+works in the task container through four built-in tools (`bash`, `read_file`,
+`write_file`, `edit_file`) plus the task's own MCP tools, and finishes when it
+provides a complete answer without calling a tool. That answer becomes the final
+message. Calls go to the Chat Completions API, or to the Responses API for
+OpenAI's GPT-6 models (`RESPONSES_MODELS`).
+
+Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
+`COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
+for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import posixpath
+import re
+import sys
+import types
+from typing import Any
+
+import openai
+import taskbridge
+
+MODEL = os.environ.get("MODEL_NAME", "")
+# The model's highest reasoning level: max for Claude, GLM, GPT-6 and
+# DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
+# overrides it.
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+EFFORT = os.environ.get("REASONING_EFFORT") or (
+    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+)
+# OpenAI's GPT-6 models only support function tools combined with
+# reasoning_effort on the Responses API. Other models also switch to
+# /v1/responses if /v1/chat/completions returns a 400 directing them there.
+RESPONSES_MODELS = ("gpt-6",)
+RESPONSES_ONLY = re.compile(
+    r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
+)
+# Claude reuses a cached prompt prefix only where a request marks one
+# (marked()); other models cache on their own.
+CACHE_MARK = "claude" in MODEL.lower()
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+TOOL_RESULT_CHARS = 30_000
+# MCP tools are offered as functions up to this many characters of JSON in all
+DIRECT_MCP_CHARS = 40_000
+# functions one request may offer (OpenAI's limit), the built-in four included
+MAX_TOOLS = 128
+KEEP_RECENT_RESULTS = 12
+FINISH_MARGIN_SEC = 180
+RETRY_WAITS = (5, 15, 30, 60, 120)
+# How endpoints word an error saying the conversation no longer fits (xAI's:
+# "maximum prompt length is N but the request contains M tokens"). OpenAI's
+# error for too many tools ("'tools': array too long") does not match.
+CONTEXT_FULL = re.compile(
+    r"context.?(length|window|size|limit)|maximum context|too many"
+    r" tokens|prompt is too long|maximum prompt length"
+    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+# The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
+# Gemini and xAI word them in such an error.
+WINDOW_RE = re.compile(
+    r"maximum context length (?:is |of )?(\d+)"
+    r"|context (?:window|length|size)(?: limit)?(?: is| of)? (\d+)"
+    r"|tokens? > (\d+) maximum|maximum number of tokens allowed \((\d+)\)"
+    r"|maximum prompt length is (\d+)",
+    re.I,
+)
+PROMPT_RE = re.compile(
+    r"(\d+) input tokens|(\d+) in the messages|prompt is too long: (\d+)"
+    r"|input token count \((\d+)\)|request contains (\d+) tokens",
+    re.I,
+)
+MIN_OUTPUT = 1024  # the fewest output tokens to ask for
+# characters an unread tool result keeps, however full the context
+UNREAD_KEEP = 600
+# tokens left free in the window, since tokenizers count a little differently
+CONTEXT_MARGIN = 1024
+# How endpoints word an error refusing a parameter or value outright, unlike one
+# that names a smaller maximum.
+UNSUPPORTED = re.compile(
+    r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support|not"
+    r" (allowed|permitted)"
+    r"|extra (inputs|fields)|unexpected",
+    re.I,
+)
+# The standard fields of a streamed tool call, of its function, and of a reply's
+# delta. Any other field an endpoint sends goes back with the message: Gemini
+# refuses a tool call without its thought signature, which comes in the call's
+# extra_content.
+CALL_FIELDS = {"index", "id", "type", "function"}
+FUNCTION_FIELDS = {"name", "arguments"}
+DELTA_FIELDS = {
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+    "annotations",
+    "reasoning_content",
+    "reasoning",
+}
+
+client = openai.AsyncOpenAI(
+    base_url=os.environ.get("MODEL_BASE_URL"),
+    api_key=os.environ.get("MODEL_API_KEY") or "none",
+    max_retries=0,
+    timeout=900,
+)
+
+SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
+starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+
+How to work:
+- Read the whole task, then look at the files you were given before choosing an approach.
+- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
+- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
+improve it.
+- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
+container, so they are real files of that format.
+- Before you finish, open every deliverable again and check that it is complete and readable.
+- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+
+When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
+and the key results. That answer is graded together with your files."""
+
+MCP_DIRECT = """
+
+The task also offers its own tools (the functions named <server>__<tool>)."""
+
+MCP_CATALOG = """
+
+The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call \
+to run it.
+{catalog}"""
+
+SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
+continue without them: what the task requires, what you found in the files, every file you created or changed (with \
+its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+
+
+def tool(
+    name: str, description: str, required: list[str], **properties: Any
+) -> dict[str, Any]:
+  """Builds an OpenAI function-tool definition dictionary.
+
+  Args:
+    name: Tool function name.
+    description: Human-readable tool description.
+    required: List of required parameter names.
+    **properties: Parameter JSON Schema definitions keyed by parameter name.
+
+  Returns:
+    An OpenAI function-tool specification dictionary.
+  """
+  return {
+      "type": "function",
+      "function": {
+          "name": name,
+          "description": description,
+          "parameters": {
+              "type": "object",
+              "properties": properties,
+              "required": required,
+          },
+      },
+  }
+
+
+TOOLS = [
+    tool(
+        "bash",
+        "Run a bash command in the task container and return its exit code and"
+        " output. Each call starts a new shell in the working directory: only"
+        " files persist between calls.",
+        ["command"],
+        command={"type": "string"},
+        timeout_sec={
+            "type": "integer",
+            "description": (
+                "Stop the command after this many seconds (default 120)."
+            ),
+        },
+    ),
+    tool(
+        "read_file",
+        "Read a text file from the task container.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    tool(
+        "write_file",
+        "Create or overwrite a file in the task container; parent directories"
+        " are created.",
+        ["path", "content"],
+        path={"type": "string"},
+        content={"type": "string"},
+        append={
+            "type": "boolean",
+            "description": (
+                "Add to the end of the file instead (write a large file in"
+                " parts)."
+            ),
+        },
+    ),
+    tool(
+        "edit_file",
+        "Replace exact text in a file. old_text must occur exactly once unless"
+        " replace_all is true.",
+        ["path", "old_text", "new_text"],
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+        replace_all={"type": "boolean"},
+    ),
+]
+MCP_TOOLS = [
+    tool(
+        "mcp_find",
+        "Show the description and parameters of the task's own tools that match"
+        " a query.",
+        ["query"],
+        query={
+            "type": "string",
+            "description": "A tool name, or words describing what you need.",
+        },
+    ),
+    tool(
+        "mcp_call",
+        "Run one of the task's own tools.",
+        ["tool", "arguments"],
+        tool={"type": "string", "description": "The tool's name as listed."},
+        arguments={"type": "object"},
+    ),
+]
+
+
+def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
+
+==============================================================================
+Agent.__init__ (lines 803-821)
+==============================================================================
+def __init__(self, session: taskbridge.Session):
+    self.session = session
+    self.tools = list(TOOLS)
+    self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+    self.messages: list[dict[str, Any]] = []
+    self.prompt_tokens = 0
+    # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
+    # lowered by shrink_output when the endpoint refuses that many), or less
+    # when the context window has less room beside the prompt.
+    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+    self.context_window: int | None = None  # learned from a context-full error
+    self.max_output = self.output_ceiling  # the limit the last call asked for
+    # max_tokens once an endpoint refuses this one
+    self.token_limit = "max_completion_tokens"
+    # empty once an endpoint refuses it
+    self.effort = {"reasoning_effort": EFFORT}
+    # whether calls go to the Responses API rather than Chat Completions
+    self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+    self.finish_margin = FINISH_MARGIN_SEC
+
+==============================================================================
+Agent.connect_mcp (lines 951-1008)
+==============================================================================
+async def connect_mcp(self) -> str:
+    """Connects to the task's MCP servers and registers their tools.
+
+    Exposes a small set of MCP tools directly as OpenAI functions; for larger
+    tool sets, lists their names in the system prompt and exposes `mcp_find`
+    and `mcp_call`.
+
+    Returns:
+      The system-prompt section describing the available MCP tools.
+    """
+    for spec in self.session.mcp_servers:
+      server = MCPServer(self.session, spec)
+      try:
+        await server.start()
+      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+        continue
+      for t in server.tools:
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+        self.mcp[unique_name(name, self.mcp)] = (server, t)
+      await self.session.log(
+          f"MCP server {server.name}: {len(server.tools)} tools"
+      )
+    if not self.mcp:
+      return ""
+    functions = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": (t.get("description") or t["name"])[:1024],
+                "parameters": (
+                    {
+                        k: v
+                        for k, v in (t.get("inputSchema") or {}).items()
+                        if k != "$schema"
+                    }
+                    or {"type": "object", "properties": {}}
+                ),
+            },
+        }
+        for name, (_, t) in self.mcp.items()
+    ]
+    if (
+        len(json.dumps(functions)) <= DIRECT_MCP_CHARS
+        and len(self.tools) + len(functions) <= MAX_TOOLS
+    ):
+      self.tools += functions
+      return MCP_DIRECT
+    self.tools += MCP_TOOLS
+    servers: dict[str, list[str]] = {}
+    for name, (server, _) in self.mcp.items():
+      servers.setdefault(server.name, []).append(name)
+    return MCP_CATALOG.format(
+        catalog="\n".join(
+            f"{s}: {', '.join(names)}" for s, names in servers.items()
+        )
+    )
+
+==============================================================================
+Agent.run_tool (lines 1500-1543)
+==============================================================================
+async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    """Dispatches a tool call by `name` and returns its clipped text output.
+
+    Args:
+      name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
+        `mcp_find`, `mcp_call`, or a direct MCP tool name).
+      args: Parsed tool arguments dictionary.
+
+    Returns:
+      The tool output or error string.
+    """
+    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    try:
+      if name == "mcp_call":
+        name, args = str(args.get("tool", "")), args.get("arguments") or {}
+        args = json.loads(args) if isinstance(args, str) else args
+        if name not in self.mcp:
+          return f"error: no tool named {name!r}; use mcp_find"
+      if name in self.mcp:
+        server, t = self.mcp[name]
+        return clip(await server.call(t["name"], args))
+      if name == "mcp_find":
+        return self.find_mcp(str(args.get("query", "")))
+      handler = {
+          "bash": self.bash,
+          "read_file": self.read_file,
+          "write_file": self.write_file,
+          "edit_file": self.edit_file,
+      }.get(name)
+      return (
+          clip(await handler(**args))
+          if handler
+          else f"error: there is no tool named {name}"
+      )
+    except taskbridge.TaskError as exc:
+      return f"error: {exc}"
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+      return f"error: {type(exc).__name__}: {exc}"
+
+==============================================================================
+Agent.path (lines 1545-1558)
+==============================================================================
+def path(self, path: str) -> str:
+    """Resolves `path` relative to `self.session.workdir` if not absolute.
+
+    Args:
+      path: Absolute or workdir-relative file path.
+
+    Returns:
+      The resolved container path string.
+    """
+    return (
+        path
+        if path.startswith("/")
+        else posixpath.join(self.session.workdir, path)
+    )
+
+==============================================================================
+Agent.bash (lines 1560-1582)
+==============================================================================
+async def bash(self, command: str, timeout_sec: int = 120) -> str:
+    """Executes `command` with bash in the task container.
+
+    Args:
+      command: Shell command string to run.
+      timeout_sec: Timeout in seconds, cut to end before the time kept for the
+        final summary.
+
+    Returns:
+      Formatted exit code and command output string.
+    """
+    cap = int(self.session.limits.get("exec_timeout_sec") or 600)
+    left = self.session.time_left()
+    if left is not None:
+      cap = min(cap, max(1, int(left - self.finish_margin)))
+    result = await self.session.exec(
+        command, taskbridge.positive_int(timeout_sec, 120, cap)
+    )
+    note = " (timed out)" if result.get("timed_out") else ""
+    return (
+        "exit code"
+        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+    )
+
+==============================================================================
+Agent.read_file (lines 1584-1599)
+==============================================================================
+async def read_file(self, path: str) -> str:
+    """Reads a UTF-8 text file from `path` in the task container.
+
+    Args:
+      path: File path inside the task container.
+
+    Returns:
+      Decoded file contents, or a notice if the file is binary or empty.
+    """
+    data = await self.session.read_file(self.path(path))
+    if b"\0" in data[:8192]:
+      return (
+          f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
+          " (python3, unzip -l, ...)"
+      )
+    return data.decode("utf-8", "replace") or "(empty file)"
+
+==============================================================================
+Agent.write_file (lines 1601-1617)
+==============================================================================
+async def write_file(
+      self, path: str, content: str, append: bool = False
+  ) -> str:
+    """Writes or appends `content` to `path` in the task container.
+
+    Args:
+      path: Destination file path inside the task container.
+      content: Text content to write.
+      append: Whether to append to the file instead of overwriting.
+
+    Returns:
+      Confirmation string with the resulting file size in bytes.
+    """
+    size = await self.session.write_file(
+        self.path(path), content, append=bool(append)
+    )
+    return f"{path} now holds {size} bytes"
+
+==============================================================================
+Agent.edit_file (lines 1619-1647)
+==============================================================================
+async def edit_file(
+      self, path: str, old_text: str, new_text: str, replace_all: bool = False
+  ) -> str:
+    """Replaces `old_text` with `new_text` in `path` inside the task container.
+
+    Args:
+      path: Target file path inside the task container.
+      old_text: Substring to search for.
+      new_text: Replacement string.
+      replace_all: Whether to replace all occurrences instead of requiring one.
+
+    Returns:
+      Confirmation string or an error message if `old_text` is missing or
+      ambiguous.
+    """
+    text = (await self.session.read_file(self.path(path))).decode("utf-8")
+    count = text.count(old_text) if old_text else 0
+    if count == 0:
+      return f"error: old_text was not found in {path}"
+    if count > 1 and not replace_all:
+      return (
+          f"error: old_text occurs {count} times in {path}; add context to make"
+          " it unique, or set replace_all"
+      )
+    await self.session.write_file(
+        self.path(path),
+        text.replace(old_text, new_text, -1 if replace_all else 1),
+    )
+    return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+
+==============================================================================
+solve() (lines 1782-1796)
+==============================================================================
+async def solve(session: taskbridge.Session) -> str:
+  """Runs `Agent` on `session` and returns the final answer.
+
+  Args:
+    session: Active task session.
+
+  Returns:
+    The final summary string returned by the agent.
+  """
+  print(
+      f"task: workdir {session.workdir}, model {MODEL},"
+      f" {len(session.mcp_servers)} MCP server(s)",
+      file=sys.stderr,
+  )
+  return await Agent(session).run()
+
+==============================================================================
+TOP-LEVEL CONFIGURATION (line 43)
+==============================================================================
+MODEL = os.environ.get("MODEL_NAME", "")
+
+==============================================================================
+TOP-LEVEL CONFIGURATION (line 66)
+==============================================================================
+MAX_TOOLS = 128
+
+==============================================================================
+TOP-LEVEL CONFIGURATION (line 132)
+==============================================================================
+SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
+starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+
+How to work:
+- Read the whole task, then look at the files you were given before choosing an approach.
+- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
+- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
+improve it.
+- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
+container, so they are real files of that format.
+- Before you finish, open every deliverable again and check that it is complete and readable.
+- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+
+When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
+and the key results. That answer is graded together with your files."""
+
+==============================================================================
+TOP-LEVEL CONFIGURATION (line 192)
+==============================================================================
+TOOLS = [
+    tool(
+        "bash",
+        "Run a bash command in the task container and return its exit code and"
+        " output. Each call starts a new shell in the working directory: only"
+        " files persist between calls.",
+        ["command"],
+        command={"type": "string"},
+        timeout_sec={
+            "type": "integer",
+            "description": (
+                "Stop the command after this many seconds (default 120)."
+            ),
+        },
+    ),
+    tool(
+        "read_file",
+        "Read a text file from the task container.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    tool(
+        "write_file",
+        "Create or overwrite a file in the task container; parent directories"
+        " are created.",
+        ["path", "content"],
+        path={"type": "string"},
+        content={"type": "string"},
+        append={
+            "type": "boolean",
+            "description": (
+                "Add to the end of the file instead (write a large file in"
+                " parts)."
+            ),
+        },
+    ),
+    tool(
+        "edit_file",
+        "Replace exact text in a file. old_text must occur exactly once unless"
+        " replace_all is true.",
+        ["path", "old_text", "new_text"],
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+        replace_all={"type": "boolean"},
+    ),
+]
+
+==============================================================================
+TOP-LEVEL CONFIGURATION (line 239)
+==============================================================================
+MCP_TOOLS = [
+    tool(
+        "mcp_find",
+        "Show the description and parameters of the task's own tools that match"
+        " a query.",
+        ["query"],
+        query={
+            "type": "string",
+            "description": "A tool name, or words describing what you need.",
+        },
+    ),
+    tool(
+        "mcp_call",
+        "Run one of the task's own tools.",
+        ["tool", "arguments"],
+        tool={"type": "string", "description": "The tool's name as listed."},
+        arguments={"type": "object"},
+    ),
+]

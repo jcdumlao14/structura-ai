@@ -1,0 +1,497 @@
+
+================================================================================
+FILE: src\structura\completion.py
+================================================================================
+"""Deterministic completion checks for STRUCTURA AI tasks."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+
+@dataclass(frozen=True)
+class CompletionReport:
+    """Outcome of a task completion assessment."""
+
+    status: str
+    complete: bool
+    checked_deliverables: tuple[str, ...]
+    issues: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class CompletionGate:
+    """Assess deliverables and unresolved verification or recovery issues.
+
+    This gate checks task completeness. It does not certify engineering
+    safety, regulatory compliance, or professional approval.
+    """
+
+    VALID_STATUSES = {"complete", "incomplete", "review_required"}
+
+    def __init__(
+        self,
+        workdir: str | Path,
+        required_deliverables: Iterable[str | Path] = (),
+    ) -> None:
+        self.workdir = Path(workdir).resolve()
+        self.required_deliverables = tuple(
+            str(path) for path in required_deliverables
+        )
+
+        if not self.workdir.exists() or not self.workdir.is_dir():
+            raise ValueError("workdir must be an existing directory")
+
+        if any(not path.strip() for path in self.required_deliverables):
+            raise ValueError("required deliverable paths cannot be empty")
+
+    @staticmethod
+    def _field(item: Any, name: str, default: Any = None) -> Any:
+        if isinstance(item, Mapping):
+            return item.get(name, default)
+        return getattr(item, name, default)
+
+    def _check_deliverables(self) -> tuple[list[str], list[str]]:
+        checked: list[str] = []
+        issues: list[str] = []
+
+        for relative_path in self.required_deliverables:
+            candidate = Path(relative_path)
+
+            if candidate.is_absolute():
+                issues.append(
+                    f"Unsafe deliverable path (absolute path): {relative_path}"
+                )
+                continue
+
+            try:
+                resolved = (self.workdir / candidate).resolve()
+                resolved.relative_to(self.workdir)
+            except (OSError, ValueError, RuntimeError):
+                issues.append(
+                    f"Unsafe deliverable path (outside workdir): {relative_path}"
+                )
+                continue
+
+            if not resolved.is_file():
+                issues.append(f"Missing deliverable: {relative_path}")
+                continue
+
+            try:
+                if resolved.stat().st_size == 0:
+                    issues.append(f"Empty deliverable: {relative_path}")
+                    continue
+            except OSError:
+                issues.append(f"Unable to inspect deliverable: {relative_path}")
+                continue
+
+            checked.append(relative_path)
+
+        return checked, issues
+
+    @staticmethod
+    def _check_evidence(ledger: Any | None) -> list[str]:
+        if ledger is None:
+            return []
+
+        validate = getattr(ledger, "validate", None)
+        if not callable(validate):
+            return ["Evidence ledger does not provide a validate() method"]
+
+        try:
+            errors = validate()
+        except Exception as exc:
+            return [f"Evidence validation raised an error: {exc}"]
+
+        if not isinstance(errors, list):
+            return ["Evidence validation returned an unexpected result"]
+
+        return [f"Evidence validation: {error}" for error in errors]
+
+    @classmethod
+    def _check_verification(
+        cls, results: Iterable[Any]
+    ) -> list[str]:
+        issues: list[str] = []
+
+        for index, result in enumerate(results):
+            status = cls._field(result, "status")
+            check_id = cls._field(result, "check_id", f"check-{index + 1}")
+
+            if status == "failed":
+                issues.append(f"Verification failed: {check_id}")
+            elif status == "review_required":
+                issues.append(f"Verification requires review: {check_id}")
+            elif status != "passed":
+                issues.append(
+                    f"Verification has an unknown or missing status: {check_id}"
+                )
+
+        return issues
+
+    @classmethod
+    def _check_recovery(
+        cls, history: Iterable[Any]
+    ) -> list[str]:
+        issues: list[str] = []
+
+        for index, decision in enumerate(history):
+            action = cls._field(decision, "action")
+            requires_review = cls._field(decision, "requires_review", False)
+            operation_id = cls._field(
+                decision, "operation_id", f"operation-{index + 1}"
+            )
+
+            if requires_review or action == "escalate":
+                issues.append(
+                    f"Recovery requires review: {operation_id}"
+                )
+
+        return issues
+
+    def assess(
+        self,
+        *,
+        ledger: Any | None = None,
+        verification_results: Iterable[Any] = (),
+        recovery_history: Iterable[Any] = (),
+    ) -> CompletionReport:
+        """Assess task completeness without blocking the agent's final response."""
+
+        checked, deliverable_issues = self._check_deliverables()
+        evidence_issues = self._check_evidence(ledger)
+        verification_issues = self._check_verification(verification_results)
+        recovery_issues = self._check_recovery(recovery_history)
+
+        issues = (
+            deliverable_issues
+            + evidence_issues
+            + verification_issues
+            + recovery_issues
+        )
+
+        if deliverable_issues:
+            status = "incomplete"
+        elif issues:
+            status = "review_required"
+        else:
+            status = "complete"
+
+        return CompletionReport(
+            status=status,
+            complete=(status == "complete"),
+            checked_deliverables=tuple(checked),
+            issues=tuple(issues),
+        )
+
+
+================================================================================
+FILE: src\structura\agent_tools.py
+================================================================================
+
+"""Tool integration layer for STRUCTURA AI.
+
+Provides deterministic engineering tools to the existing Google agent.
+The module does not execute shell commands or access the task filesystem.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from typing import Any
+
+from structura.evidence import EvidenceLedger, EvidenceRecord
+from structura.unit_guard import UnitGuard
+from structura.verifier import EngineeringVerifier
+from structura.recovery import RecoveryController
+
+
+def _tool(
+    name: str,
+    description: str,
+    required: list[str],
+    **properties: Any,
+) -> dict[str, Any]:
+    """Build an OpenAI-compatible function tool definition."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
+
+
+def _json_result(data: Any) -> str:
+    """Serialize a tool result without permitting NaN or Infinity."""
+    return json.dumps(data, ensure_ascii=False, allow_nan=False, default=str)
+
+
+def build_structura_tools() -> list[dict[str, Any]]:
+    """Return the STRUCTURA tools in OpenAI function-tool format."""
+
+    return [
+        _tool(
+            "record_evidence",
+            (
+                "Record traceable engineering evidence from a task file. "
+                "Include the source file, location such as page or sheet, "
+                "claim, and optional value and unit. Do not invent sources."
+            ),
+            ["evidence_id", "source_file", "location", "claim"],
+            evidence_id={"type": "string"},
+            source_file={"type": "string"},
+            location={"type": "string"},
+            claim={"type": "string"},
+            value={},
+            unit={"type": "string"},
+            calculation_method={"type": "string"},
+            metadata={"type": "object"},
+        ),
+        _tool(
+            "convert_units",
+            (
+                "Convert a numerical quantity between supported engineering "
+                "units. Rejects incompatible dimensions and invalid values."
+            ),
+            ["value", "source_unit", "target_unit"],
+            value={"type": "number"},
+            source_unit={"type": "string"},
+            target_unit={"type": "string"},
+        ),
+        _tool(
+            "verify_numeric",
+            (
+                "Independently compare an expected engineering value with an "
+                "actual value. Supports unit conversion and absolute plus "
+                "relative tolerances. Numerical consistency is not proof of "
+                "engineering-code compliance or design safety."
+            ),
+            ["expected", "actual", "unit"],
+            expected={"type": "number"},
+            actual={"type": "number"},
+            unit={"type": "string"},
+            actual_unit={"type": "string"},
+            absolute_tolerance={"type": "number"},
+            relative_tolerance={"type": "number"},
+            check_id={"type": "string"},
+            evidence_id={"type": "string"},
+        ),
+        _tool(
+            "structura_status",
+            (
+                "Summarize the current task's evidence records, numerical "
+                "verification results, and recovery history."
+            ),
+            [],
+        ),
+    ]
+
+
+class StructuraToolbox:
+    """Task-scoped handlers for STRUCTURA's deterministic tools."""
+
+    def __init__(
+        self,
+        ledger: EvidenceLedger | None = None,
+        unit_guard: UnitGuard | None = None,
+        verifier: EngineeringVerifier | None = None,
+        recovery: RecoveryController | None = None,
+    ) -> None:
+        self.ledger = ledger or EvidenceLedger()
+        self.unit_guard = unit_guard or UnitGuard()
+        self.verifier = verifier or EngineeringVerifier(self.ledger)
+        self.recovery = recovery or RecoveryController()
+
+    def record_evidence(
+        self,
+        evidence_id: str,
+        source_file: str,
+        location: str,
+        claim: str,
+        value: Any = None,
+        unit: str | None = None,
+        calculation_method: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        """Add one evidence record to the task's ledger."""
+
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("metadata must be a JSON object")
+
+        record = EvidenceRecord(
+            evidence_id=evidence_id,
+            source_file=source_file,
+            location=location,
+            claim=claim,
+            value=value,
+            unit=unit,
+            calculation_method=calculation_method,
+            metadata=metadata or {},
+        )
+
+        # Validate JSON compatibility before modifying the ledger.
+        _json_result(asdict(record))
+
+        self.ledger.add(record)
+
+        return _json_result({
+            "success": True,
+            "evidence_id": evidence_id,
+            "source_file": source_file,
+            "verification_status": record.verification_status,
+            "message": "Evidence recorded. It has not been independently verified.",
+        })
+
+    def convert_units(
+        self,
+        value: float,
+        source_unit: str,
+        target_unit: str,
+    ) -> str:
+        """Perform a deterministic unit conversion."""
+
+        converted = self.unit_guard.convert(
+            value,
+            source_unit,
+            target_unit,
+        )
+
+        return _json_result({
+            "success": True,
+            "input_value": value,
+            "source_unit": source_unit,
+            "converted_value": converted,
+            "target_unit": target_unit,
+        })
+
+    def verify_numeric(
+        self,
+        expected: float,
+        actual: float,
+        unit: str,
+        actual_unit: str | None = None,
+        absolute_tolerance: float = 1e-9,
+        relative_tolerance: float = 1e-6,
+        check_id: str = "numeric-check",
+        evidence_id: str | None = None,
+    ) -> str:
+        """Run an independent numerical consistency check."""
+
+        result = self.verifier.check_numeric(
+            expected=expected,
+            actual=actual,
+            unit=unit,
+            actual_unit=actual_unit,
+            absolute_tolerance=absolute_tolerance,
+            relative_tolerance=relative_tolerance,
+            check_id=check_id,
+            evidence_id=evidence_id,
+        )
+
+        return _json_result({
+            "success": True,
+            "verification": asdict(result),
+            "important_note": (
+                "A passed numerical check does not establish engineering "
+                "code compliance or professional approval."
+            ),
+        })
+
+    def structura_status(self) -> str:
+        """Return a compact summary of the current task's STRUCTURA state."""
+
+        validation_issues: list[str] = []
+
+        try:
+            validation = self.ledger.validate()
+
+            if isinstance(validation, (list, tuple)):
+                validation_issues = [str(item) for item in validation]
+            elif validation is False:
+                validation_issues = ["Evidence ledger validation failed"]
+
+        except (TypeError, ValueError, RuntimeError) as exc:
+            validation_issues = [str(exc)]
+
+        return _json_result({
+            "evidence": {
+                "count": len(self.ledger),
+                "valid": not validation_issues,
+                "issues": validation_issues,
+            },
+            "verification": self.verifier.summary(),
+            "recovery": self.recovery.summary(),
+            "recovery_history_count": len(self.recovery.history),
+        })
+
+    def dispatch(self, name: str, arguments: dict[str, Any]) -> str:
+        """Dispatch one STRUCTURA tool call."""
+
+        handlers = {
+            "record_evidence": self.record_evidence,
+            "convert_units": self.convert_units,
+            "verify_numeric": self.verify_numeric,
+            "structura_status": self.structura_status,
+        }
+
+        handler = handlers.get(name)
+
+        if handler is None:
+            return _json_result({
+                "success": False,
+                "error": f"Unknown STRUCTURA tool: {name}",
+            })
+
+        if not isinstance(arguments, dict):
+            return _json_result({
+                "success": False,
+                "error": "Tool arguments must be a JSON object",
+            })
+
+        try:
+            return handler(**arguments)
+        except (TypeError, ValueError, KeyError, RuntimeError) as exc:
+            return _json_result({
+                "success": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+
+
+================================================================================
+FILE: serve.py — Agent.__init__
+================================================================================
+816:   def __init__(self, session: taskbridge.Session):
+817:     self.session = session
+818:     self.structura = StructuraToolbox()
+819:     self.structura_tools = build_structura_tools()
+820:     self.structura_tool_names = frozenset(
+821:         item["function"]["name"] for item in self.structura_tools
+822:     )
+823:     self.tools = list(TOOLS) + self.structura_tools
+824:     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+825:     self.messages: list[dict[str, Any]] = []
+826:     self.prompt_tokens = 0
+827:     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
+828:     # lowered by shrink_output when the endpoint refuses that many), or less
+829:     # when the context window has less room beside the prompt.
+830:     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+831:     self.context_window: int | None = None  # learned from a context-full error
+832:     self.max_output = self.output_ceiling  # the limit the last call asked for
+833:     # max_tokens once an endpoint refuses this one
+834:     self.token_limit = "max_completion_tokens"
+835:     # empty once an endpoint refuses it
+836:     self.effort = {"reasoning_effort": EFFORT}
+837:     # whether calls go to the Responses API rather than Chat Completions
+838:     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+839:     self.finish_margin = FINISH_MARGIN_SEC

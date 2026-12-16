@@ -1,0 +1,58 @@
+A2 L2 B1 PANEL BASE SHEAR AUDIT - GROSS WALL AREA
+==============================================================================
+Basis: EOR Section 6.4 simple-beam panel reaction; ASD wind pressure.
+Roof deck support height h = 28.00 ft.
+B1 vendor allowable = 1.40 kip/ft of panel length.
+
+CORRECTED AREA METHOD
+- Use the source CSV ASD pressure and band elevation limits.
+- Reconstruct gross patch area as panel length x full band height.
+- Do not use source exposed_area_sf as the B1 force area where it is reduced.
+- This retains pressure on opening areas as required by EOR Section 6.3.
+- Source exposed_area_sf is retained only as an audit diagnostic.
+
+BASE REACTION METHOD
+- R_base = p_ASD * A_gross * (1 - z_centroid/h).
+- Sum signed patch reactions for each panel and scenario.
+- Compare absolute net base reaction with 1.40 kip/ft x panel length.
+- Also report sum of absolute patch reactions to show cancellation.
+- A parapet patch with centroid above h produces a reverse-sign base reaction.
+
+SCENARIO MAPPING
+- W01-W08: supplied direct ASD pressure patterns.
+- W09/W10: W01 pressures scaled by 0.75.
+- W11/W12: W03 pressures scaled by 0.75.
+- Torsional diaphragm nodal forces are not local wall pressure patches.
+
+AREA DIAGNOSTIC
+- Source wind rows: 2520.
+- Unique panels: 63.
+- Patch records with source area below gross area: 200.
+- Maximum source area reduction: 112.000 sf at N107 B3 W01.
+- All B1 forces in this audit use reconstructed gross area.
+
+CHECK RESULTS
+- Panels checked: 63.
+- Scenarios per panel: 12.
+- Panel/scenario checks: 756.
+- Patch-level reaction records: 3780.
+- PASS: 756.
+- FAIL: 0.
+- Torsion-scaled patch mappings: 1260.
+- Governing panel/scenario: N204 / W03.
+- Governing signed base reaction: -3.551716 kip.
+- Governing absolute net base shear: 3.551716 kip.
+- B1 allowable: 16.800000 kip.
+- Governing utilization: 21.1412%.
+- Governing margin: 13.248284 kip.
+- Largest sum of absolute patch reactions: 5.339347 kip at N108 / W01.
+
+LIMITATIONS
+- This audits the stated B1 base shear allowable only.
+- It does not check foundation anchorage, local concrete, panel reinforcement,
+  panel flexure, out-of-plane design, or T1 tie-down uplift.
+- The source pressure values themselves are not independently re-derived here.
+- The 0.75 pressure scaling for torsional scenarios follows the stated EOR
+  principal-axis torsion procedure; torsional diaphragm forces are separate.
+
+STATUS: PASS - all panel/scenario checks within stated B1 allowable.

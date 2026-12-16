@@ -1,0 +1,276 @@
+STRUCTURA AGENT TOOL REGISTRATION INSPECTION
+==============================================================================
+Agent class line: 817
+
+Agent.__init__
+------------------------------------------------------------------------------
+def __init__(self, session: taskbridge.Session):
+    self.session = session
+    self.structura = StructuraToolbox()
+    self.structura_tools = build_structura_tools()
+    self.structura_tool_names = frozenset(
+        item["function"]["name"] for item in self.structura_tools
+    )
+    self.tools = (
+        list(TOOLS)
+        + self.structura_tools
+        + [build_remote_completion_tool()]
+    )
+    self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+    self.messages: list[dict[str, Any]] = []
+    self.prompt_tokens = 0
+    # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
+    # lowered by shrink_output when the endpoint refuses that many), or less
+    # when the context window has less room beside the prompt.
+    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+    self.context_window: int | None = None  # learned from a context-full error
+    self.max_output = self.output_ceiling  # the limit the last call asked for
+    # max_tokens once an endpoint refuses this one
+    self.token_limit = "max_completion_tokens"
+    # empty once an endpoint refuses it
+    self.effort = {"reasoning_effort": EFFORT}
+    # whether calls go to the Responses API rather than Chat Completions
+    self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+    self.finish_margin = FINISH_MARGIN_SEC
+
+Agent.run
+------------------------------------------------------------------------------
+async def run(self) -> str:
+    """Runs the agent tool-calling loop until the task is complete.
+
+    Returns:
+      The final summary message produced by the agent.
+    """
+    mcp = await self.connect_mcp()
+    left = self.session.time_left()
+    # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
+    # short task's time
+    self.finish_margin = (
+        FINISH_MARGIN_SEC
+        if left is None
+        else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
+    )
+    self.messages = [
+        {
+            "role": "system",
+            "content": SYSTEM.format(
+                workdir=self.session.workdir,
+                mcp=mcp,
+                minutes=int(left / 60) if left else "unlimited",
+            ),
+        },
+        {"role": "user", "content": self.session.instruction},
+    ]
+    # head: the text of an answer cut off at the output limit
+    nudges, head = 0, ""
+    while True:
+      left = self.session.time_left()
+      if left is not None and left < self.finish_margin:
+        return await self.finish("Time is almost up.")
+      try:
+        reply = await self.complete(head=head)
+      except OutOfTime:
+        return await self.finish(
+            "Time is almost up, and the model is not answering."
+        )
+      # what it streamed is the answer if the summary call fails too
+      except CutOff:
+        return await self.finish("Time is almost up.")
+      arguments = [parse_arguments(call) for call in reply.calls.values()]
+      if reply.text or reply.calls:
+        # A turn with neither (its output went to hidden reasoning, or a content
+        # filter stopped it) is not sent back: endpoints refuse an assistant
+        # message with null content and no tool calls.
+        self.messages.append(reply.message())
+      text = visible(head + reply.text)
+      if text:
+        self.session.final_message = text
+      if not reply.calls:
+        if visible(reply.text) and reply.finish == "length":
+          # cut off at the output limit: ask for the rest, and reset the
+          # empty-turn count
+          nudges, head = 0, head + reply.text
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  f"Your reply was cut off at the {self.max_output}-token"
+                  " output limit. Continue where it stopped, and put long"
+                  " content in files with write_file rather than in a reply."
+              ),
+          })
+          continue
+        if visible(reply.text) or nudges >= 2:
+          return text or self.session.final_message
+        nudges += 1  # only consecutive empty turns end the run
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "Continue the task; when it is done, answer with "
+                "your summary of the deliverables."
+            ),
+        })
+        continue
+      nudges, head = 0, ""
+      for call, args in zip(reply.calls.values(), arguments):
+        result = (
+            await self.run_tool(call["name"], args)
+            if isinstance(args, dict)
+            else args
+        )
+        if reply.finish == "length" and isinstance(args, str):
+          result += (
+              f" Your reply hit the {self.max_output}-token output limit; write"
+              " large files in parts."
+          )
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+      left = self.session.time_left()
+      if left is not None:
+        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self.prompt_tokens > self.compact_at():
+        await self.compact()
+
+Agent.run_tool
+------------------------------------------------------------------------------
+async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    """Dispatches a tool call by `name` and returns its clipped text output.
+
+    Args:
+      name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
+        `mcp_find`, `mcp_call`, or a direct MCP tool name).
+      args: Parsed tool arguments dictionary.
+
+    Returns:
+      The tool output or error string.
+    """
+    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    try:
+      if name == "structura_completion_check":
+        return clip(await assess_remote_completion(
+            self.session,
+            self.session.workdir,
+            args.get("required_deliverables"),
+            self.structura,
+        ))
+      if name in self.structura_tool_names:
+        return clip(self.structura.dispatch(name, args))
+      if name == "mcp_call":
+        name, args = str(args.get("tool", "")), args.get("arguments") or {}
+        args = json.loads(args) if isinstance(args, str) else args
+        if name not in self.mcp:
+          return f"error: no tool named {name!r}; use mcp_find"
+      if name in self.mcp:
+        server, t = self.mcp[name]
+        return clip(await server.call(t["name"], args))
+      if name == "mcp_find":
+        return self.find_mcp(str(args.get("query", "")))
+      handler = {
+          "bash": self.bash,
+          "read_file": self.read_file,
+          "write_file": self.write_file,
+          "edit_file": self.edit_file,
+      }.get(name)
+      return (
+          clip(await handler(**args))
+          if handler
+          else f"error: there is no tool named {name}"
+      )
+    except taskbridge.TaskError as exc:
+      return f"error: {exc}"
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+      return f"error: {type(exc).__name__}: {exc}"
+
+TOP-LEVEL TOOL LIST DEFINITIONS
+------------------------------------------------------------------------------
+MAX_TOOLS = 128
+TOOLS = [
+    tool(
+        "bash",
+        "Run a bash command in the task container and return its exit code and"
+        " output. Each call starts a new shell in the working directory: only"
+        " files persist between calls.",
+        ["command"],
+        command={"type": "string"},
+        timeout_sec={
+            "type": "integer",
+            "description": (
+                "Stop the command after this many seconds (default 120)."
+            ),
+        },
+    ),
+    tool(
+        "read_file",
+        "Read a text file from the task container.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    tool(
+        "write_file",
+        "Create or overwrite a file in the task container; parent directories"
+        " are created.",
+        ["path", "content"],
+        path={"type": "string"},
+        content={"type": "string"},
+        append={
+            "type": "boolean",
+            "description": (
+                "Add to the end of the file instead (write a large file in"
+                " parts)."
+            ),
+        },
+    ),
+    tool(
+        "edit_file",
+        "Replace exact text in a file. old_text must occur exactly once unless"
+        " replace_all is true.",
+        ["path", "old_text", "new_text"],
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+        replace_all={"type": "boolean"},
+    ),
+]
+MCP_TOOLS = [
+    tool(
+        "mcp_find",
+        "Show the description and parameters of the task's own tools that match"
+        " a query.",
+        ["query"],
+        query={
+            "type": "string",
+            "description": "A tool name, or words describing what you need.",
+        },
+    ),
+    tool(
+        "mcp_call",
+        "Run one of the task's own tools.",
+        ["tool", "arguments"],
+        tool={"type": "string", "description": "The tool's name as listed."},
+        arguments={"type": "object"},
+    ),
+]
+
+TOOL REGISTRATION REFERENCES
+------------------------------------------------------------------------------
+50: from structura.agent_tools import StructuraToolbox, build_structura_tools
+53:     build_remote_completion_tool,
+589:     self.tools: list[dict[str, Any]] = []
+594:     self.tools = await self.list_tools()
+823:     self.structura_tools = build_structura_tools()
+824:     self.structura_tool_names = frozenset(
+827:     self.tools = (
+830:         + [build_remote_completion_tool()]
+1022:         and len(self.tools) + len(functions) <= MAX_TOOLS
+1024:       self.tools += functions
+1026:     self.tools += MCP_TOOLS
+1374:           tools=self.tools,
+1451:             for t in self.tools
+1539:       if name == "structura_completion_check":
+1546:       if name in self.structura_tool_names:

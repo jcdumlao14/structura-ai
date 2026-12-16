@@ -1,0 +1,15 @@
+{
+  "model": "Building A2 preliminary L2 Q4 membrane plus axial bars and pier springs",
+  "mesh_level": "L3",
+  "nodes": 6532,
+  "q4_elements": 6336,
+  "bar_elements": 520,
+  "combined_springs": 73,
+  "trial_bar_section": "PL6x1/2",
+  "trial_bar_area_in2": 3.0,
+  "steel_E_ksi": 29000.0,
+  "deck_trial_selection": "D22-36/4-2 in all 12 zones; zone-specific span-adjusted Gprime",
+  "load_basis": "candidate direct W01-W08 and candidate torsional W09-W12 files",
+  "status": "PRELIMINARY SOLVER DEVELOPMENT ONLY; NOT A FINAL DESIGN",
+  "original_inputs_modified": false
+}

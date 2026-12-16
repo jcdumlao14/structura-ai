@@ -1,0 +1,39 @@
+{
+  "eor_clause": "9.7",
+  "criterion": "Relative change between L2 and L3 in wall line W reaction under W01 must not exceed 5%.",
+  "recovery_method": "Sum of signed individual W-line pier spring forces, reaction_i = -k_i * Ux_i.",
+  "wall_line": "W",
+  "scenario": "W01",
+  "spring_axis": "X",
+  "L1": {
+    "mesh_size_ft": 10.0,
+    "elements": 396,
+    "W_line_W01_signed_reaction_kip": 16.86153087249974,
+    "max_unit_shear_all_12_scenarios_plf": 59.57868094279612,
+    "shear_source_field": "max_element_center_unit_shear_plf"
+  },
+  "L2": {
+    "mesh_size_ft": 5.0,
+    "elements": 1584,
+    "W_line_W01_signed_reaction_kip": 15.072794700930402,
+    "max_unit_shear_all_12_scenarios_plf": 107.32744842476001,
+    "shear_source_field": "max_element_center_unit_shear_plf"
+  },
+  "L3": {
+    "mesh_size_ft": 2.5,
+    "elements": 6336,
+    "W_line_W01_signed_reaction_kip": 13.959581989189504,
+    "max_unit_shear_all_12_scenarios_plf": 188.05691915256162,
+    "shear_source_field": "max_element_center_unit_shear_plf"
+  },
+  "absolute_L2_L3_difference_kip": 1.113212711740898,
+  "relative_change_using_L3_denominator_percent": 7.974541878137796,
+  "relative_change_using_L2_denominator_percent": 7.385576025076375,
+  "limit_percent": 5.0,
+  "pass_using_L3_denominator": false,
+  "pass_using_L2_denominator": false,
+  "unambiguous_pass_under_both_denominators": false,
+  "load_factor": 0.6,
+  "trial_steel": "PL6x1/2, A=3.00 in^2",
+  "design_status": "Preliminary trial-model convergence result; not final design approval."
+}

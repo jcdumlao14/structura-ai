@@ -1,0 +1,721 @@
+
+===========================================================================
+serve.py: AGENT INITIALIZATION AND MAIN LOOP
+===========================================================================
+  800: class Agent:
+  801:   """Manages the conversation, tool execution, and context compaction loop."""
+  802: 
+  803:   def __init__(self, session: taskbridge.Session):
+  804:     self.session = session
+  805:     self.tools = list(TOOLS)
+  806:     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+  807:     self.messages: list[dict[str, Any]] = []
+  808:     self.prompt_tokens = 0
+  809:     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
+  810:     # lowered by shrink_output when the endpoint refuses that many), or less
+  811:     # when the context window has less room beside the prompt.
+  812:     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+  813:     self.context_window: int | None = None  # learned from a context-full error
+  814:     self.max_output = self.output_ceiling  # the limit the last call asked for
+  815:     # max_tokens once an endpoint refuses this one
+  816:     self.token_limit = "max_completion_tokens"
+  817:     # empty once an endpoint refuses it
+  818:     self.effort = {"reasoning_effort": EFFORT}
+  819:     # whether calls go to the Responses API rather than Chat Completions
+  820:     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+  821:     self.finish_margin = FINISH_MARGIN_SEC
+  822: 
+  823:   async def run(self) -> str:
+  824:     """Runs the agent tool-calling loop until the task is complete.
+  825: 
+  826:     Returns:
+  827:       The final summary message produced by the agent.
+  828:     """
+  829:     mcp = await self.connect_mcp()
+  830:     left = self.session.time_left()
+  831:     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
+  832:     # short task's time
+  833:     self.finish_margin = (
+  834:         FINISH_MARGIN_SEC
+  835:         if left is None
+  836:         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
+  837:     )
+  838:     self.messages = [
+  839:         {
+  840:             "role": "system",
+  841:             "content": SYSTEM.format(
+  842:                 workdir=self.session.workdir,
+  843:                 mcp=mcp,
+  844:                 minutes=int(left / 60) if left else "unlimited",
+  845:             ),
+  846:         },
+  847:         {"role": "user", "content": self.session.instruction},
+  848:     ]
+  849:     # head: the text of an answer cut off at the output limit
+  850:     nudges, head = 0, ""
+  851:     while True:
+  852:       left = self.session.time_left()
+  853:       if left is not None and left < self.finish_margin:
+  854:         return await self.finish("Time is almost up.")
+  855:       try:
+  856:         reply = await self.complete(head=head)
+  857:       except OutOfTime:
+  858:         return await self.finish(
+  859:             "Time is almost up, and the model is not answering."
+  860:         )
+  861:       # what it streamed is the answer if the summary call fails too
+  862:       except CutOff:
+  863:         return await self.finish("Time is almost up.")
+  864:       arguments = [parse_arguments(call) for call in reply.calls.values()]
+  865:       if reply.text or reply.calls:
+  866:         # A turn with neither (its output went to hidden reasoning, or a content
+  867:         # filter stopped it) is not sent back: endpoints refuse an assistant
+  868:         # message with null content and no tool calls.
+  869:         self.messages.append(reply.message())
+  870:       text = visible(head + reply.text)
+  871:       if text:
+  872:         self.session.final_message = text
+  873:       if not reply.calls:
+  874:         if visible(reply.text) and reply.finish == "length":
+  875:           # cut off at the output limit: ask for the rest, and reset the
+  876:           # empty-turn count
+  877:           nudges, head = 0, head + reply.text
+  878:           self.messages.append({
+  879:               "role": "user",
+  880:               "content": (
+  881:                   f"Your reply was cut off at the {self.max_output}-token"
+  882:                   " output limit. Continue where it stopped, and put long"
+  883:                   " content in files with write_file rather than in a reply."
+  884:               ),
+  885:           })
+  886:           continue
+  887:         if visible(reply.text) or nudges >= 2:
+  888:           return text or self.session.final_message
+  889:         nudges += 1  # only consecutive empty turns end the run
+  890:         self.messages.append({
+  891:             "role": "user",
+  892:             "content": (
+  893:                 "Continue the task; when it is done, answer with "
+  894:                 "your summary of the deliverables."
+  895:             ),
+  896:         })
+  897:         continue
+  898:       nudges, head = 0, ""
+  899:       for call, args in zip(reply.calls.values(), arguments):
+  900:         result = (
+  901:             await self.run_tool(call["name"], args)
+  902:             if isinstance(args, dict)
+  903:             else args
+  904:         )
+  905:         if reply.finish == "length" and isinstance(args, str):
+  906:           result += (
+  907:               f" Your reply hit the {self.max_output}-token output limit; write"
+  908:               " large files in parts."
+  909:           )
+  910:         self.messages.append(
+  911:             {"role": "tool", "tool_call_id": call["id"], "content": result}
+  912:         )
+  913:       left = self.session.time_left()
+  914:       if left is not None:
+  915:         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+  916:       if self.prompt_tokens > self.compact_at():
+  917:         await self.compact()
+  918: 
+  919:   async def finish(self, why: str) -> str:
+  920:     """Prompts the model for a final summary without tools when time is up.
+  921: 
+  922:     Args:
+  923:       why: Reason string prepended to the wrap-up prompt.
+  924: 
+  925:     Returns:
+  926:       The final summary text, falling back to `self.session.final_message`.
+  927:     """
+  928:     self.messages.append({
+  929:         "role": "user",
+  930:         "content": (
+  931:             f"{why} Stop working now and answer with your final "
+  932:             "summary: what you delivered, where, and the key results."
+  933:         ),
+  934:     })
+  935:     left = self.session.time_left()
+  936:     # the summary call gets taskbridge.time_share(left, 30) seconds, and at
+  937:     # least 5
+  938:     reserve = (
+  939:         0 if left is None else left - max(5, taskbridge.time_share(left, 30))
+  940:     )
+  941:     try:
+  942:       text = visible(
+  943:           (
+  944:               await self.complete(tool_choice="none", reserve=reserve, head="")
+  945:           ).text
+  946:       )
+  947:     except (CutOff, openai.OpenAIError, OutOfTime):
+  948:       text = ""
+  949:     return text or self.session.final_message
+  950: 
+
+===========================================================================
+serve.py: MODEL RESPONSE AND TOOL EXECUTION
+===========================================================================
+ 1399:   async def respond(
+ 1400:       self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+ 1401:   ) -> None:
+ 1402:     """Streams a single Responses API call into `reply`.
+ 1403: 
+ 1404:     Keeps the conversation in Chat Completions format and converts it on each
+ 1405:     call via `response_input`. Because `store=False`, each response's output
+ 1406:     items (including encrypted reasoning) are saved and echoed back on
+ 1407:     subsequent turns. If the stream ends before `response.completed` or
+ 1408:     `response.incomplete`, `reply.finish` remains `None` so the call is retried.
+ 1409: 
+ 1410:     Args:
+ 1411:       reply: The `Reply` to populate as events arrive.
+ 1412:       messages: Conversation message list to send.
+ 1413:       tool_choice: `"auto"` or `"none"`.
+ 1414: 
+ 1415:     Raises:
+ 1416:       StreamCut: If the stream reports a transient error.
+ 1417:       StreamBadRequest: If the stream reports a non-retryable bad request.
+ 1418:     """
+ 1419:     effort = self.effort.get("reasoning_effort")
+ 1420:     stream = await client.responses.create(
+ 1421:         model=MODEL,
+ 1422:         input=response_input(messages),
+ 1423:         tools=[
+ 1424:             {"type": "function", **t["function"], "strict": False}
+ 1425:             for t in self.tools
+ 1426:         ],
+ 1427:         tool_choice=tool_choice,
+ 1428:         stream=True,
+ 1429:         store=False,
+ 1430:         include=["reasoning.encrypted_content"],
+ 1431:         max_output_tokens=self.max_output,
+ 1432:         **({"reasoning": {"effort": effort}} if effort else {}),
+ 1433:     )
+ 1434:     async for event in stream:
+ 1435:       kind = getattr(event, "type", "")
+ 1436:       if kind == "response.output_text.delta":
+ 1437:         reply.text += event.delta or ""
+ 1438:       elif kind in ("error", "response.failed"):
+ 1439:         raise stream_error(
+ 1440:             getattr(getattr(event, "response", None), "error", None) or event
+ 1441:         )
+ 1442:       elif kind in ("response.completed", "response.incomplete"):
+ 1443:         done = event.response
+ 1444:         items = [i.model_dump(exclude_none=True) for i in done.output or []]
+ 1445:         reply.extra = {"output_items": items}
+ 1446:         reply.text = "".join(
+ 1447:             part.get("text", "")
+ 1448:             for item in items
+ 1449:             if item.get("type") == "message"
+ 1450:             for part in item.get("content") or []
+ 1451:             if part.get("type") == "output_text"
+ 1452:         )
+ 1453:         for item in items:
+ 1454:           if item.get("type") == "function_call":
+ 1455:             reply.calls[len(reply.calls)] = {
+ 1456:                 "id": item.get("call_id") or "",
+ 1457:                 "name": item.get("name") or "",
+ 1458:                 "arguments": item.get("arguments") or "",
+ 1459:                 "extra": {},
+ 1460:                 "function_extra": {},
+ 1461:             }
+ 1462:         reply.usage = chat_usage(done.usage)
+ 1463:         reason = getattr(done.incomplete_details, "reason", None)
+ 1464:         if kind == "response.completed":
+ 1465:           reply.finish = "tool_calls" if reply.calls else "stop"
+ 1466:         else:
+ 1467:           reply.finish = reason if reason == "content_filter" else "length"
+ 1468: 
+ 1469:   async def record(self, reply: Reply) -> None:
+ 1470:     """Updates `prompt_tokens` from `reply` and reports token usage.
+ 1471: 
+ 1472:     Args:
+ 1473:       reply: Completed `Reply` from `stream()`.
+ 1474:     """
+ 1475:     if reply.usage is None:
+ 1476:       self.prompt_tokens = self.estimate_prompt_tokens()
+ 1477:       return
+ 1478:     self.prompt_tokens = reply.usage.prompt_tokens or 0
+ 1479:     await self.report(reply)
+ 1480: 
+ 1481:   async def report(self, reply: Reply) -> None:
+ 1482:     """Reports token usage from `reply` to the evaluator session if present.
+ 1483: 
+ 1484:     Args:
+ 1485:       reply: Completed `Reply` whose `usage` should be reported.
+ 1486:     """
+ 1487:     usage = reply.usage
+ 1488:     if usage is None:
+ 1489:       return
+ 1490:     cached = (
+ 1491:         getattr(
+ 1492:             getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0
+ 1493:         )
+ 1494:         or 0
+ 1495:     )
+ 1496:     await self.session.usage(
+ 1497:         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
+ 1498:     )
+ 1499: 
+ 1500:   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+ 1501:     """Dispatches a tool call by `name` and returns its clipped text output.
+ 1502: 
+ 1503:     Args:
+ 1504:       name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
+ 1505:         `mcp_find`, `mcp_call`, or a direct MCP tool name).
+ 1506:       args: Parsed tool arguments dictionary.
+ 1507: 
+ 1508:     Returns:
+ 1509:       The tool output or error string.
+ 1510:     """
+ 1511:     await self.session.log(f"{name} {json.dumps(args)[:400]}")
+ 1512:     try:
+ 1513:       if name == "mcp_call":
+ 1514:         name, args = str(args.get("tool", "")), args.get("arguments") or {}
+ 1515:         args = json.loads(args) if isinstance(args, str) else args
+ 1516:         if name not in self.mcp:
+ 1517:           return f"error: no tool named {name!r}; use mcp_find"
+ 1518:       if name in self.mcp:
+ 1519:         server, t = self.mcp[name]
+ 1520:         return clip(await server.call(t["name"], args))
+ 1521:       if name == "mcp_find":
+ 1522:         return self.find_mcp(str(args.get("query", "")))
+ 1523:       handler = {
+ 1524:           "bash": self.bash,
+ 1525:           "read_file": self.read_file,
+ 1526:           "write_file": self.write_file,
+ 1527:           "edit_file": self.edit_file,
+ 1528:       }.get(name)
+ 1529:       return (
+ 1530:           clip(await handler(**args))
+ 1531:           if handler
+ 1532:           else f"error: there is no tool named {name}"
+ 1533:       )
+ 1534:     except taskbridge.TaskError as exc:
+ 1535:       return f"error: {exc}"
+ 1536:     except (
+ 1537:         AttributeError,
+ 1538:         KeyError,
+ 1539:         TypeError,
+ 1540:         ValueError,
+ 1541:         RuntimeError,
+ 1542:     ) as exc:
+ 1543:       return f"error: {type(exc).__name__}: {exc}"
+ 1544: 
+ 1545:   def path(self, path: str) -> str:
+
+===========================================================================
+serve.py: CONTEXT COMPACTION AND TASK ENTRY
+===========================================================================
+ 1661:   async def compact(self, force: bool = False) -> bool:
+ 1662:     """Compacts conversation history without modifying unread tool results.
+ 1663: 
+ 1664:     First truncates older read tool outputs (keeping `KEEP_RECENT_RESULTS`
+ 1665:     unless `force` is `True`). If that is insufficient, summarizes older turns
+ 1666:     via a model call. Claude's thinking blocks stay on the kept turns: a block's
+ 1667:     signature does not depend on the turns before it, and Claude refuses a tool
+ 1668:     loop whose newest turn lost its block.
+ 1669: 
+ 1670:     Args:
+ 1671:       force: Whether compaction was triggered by a context-full error.
+ 1672: 
+ 1673:     Returns:
+ 1674:       `True` if any tool results were truncated or turns were summarized.
+ 1675:     """
+ 1676:     unread = {id(m) for m in self.unread()}
+ 1677:     results = [
+ 1678:         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
+ 1679:     ]
+ 1680:     # with `force`, the endpoint's own count of the prompt wins when it is
+ 1681:     # larger: the estimate can run low
+ 1682:     cuts, size = [], max(
+ 1683:         self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
+ 1684:     )
+ 1685:     for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
+ 1686:       if force and self.context_window and size <= self.compact_at():
+ 1687:         break
+ 1688:       if len(m["content"]) > 600 and id(m) not in unread:
+ 1689:         size -= (len(m["content"]) - 400) // 4
+ 1690:         m["content"] = (
+ 1691:             m["content"][:400]
+ 1692:             + "\n[... removed to save context; run the tool again if needed"
+ 1693:             " ...]"
+ 1694:         )
+ 1695:         cuts.append(n)
+ 1696:     if cuts:
+ 1697:       await self.session.log(f"context: cut {len(cuts)} old tool results")
+ 1698:       self.prompt_tokens = self.estimate_prompt_tokens()
+ 1699:       if (
+ 1700:           not force
+ 1701:           or not self.context_window
+ 1702:           or self.prompt_tokens <= self.compact_at()
+ 1703:       ):
+ 1704:         return True
+ 1705:     cut = len(self.messages) - 6
+ 1706:     # the kept turns must not start with tool results whose call was replaced by
+ 1707:     # the notes
+ 1708:     while cut > 3 and self.messages[cut]["role"] == "tool":
+ 1709:       cut -= 1
+ 1710:     if cut < 10:  # too few turns to be worth a notes call
+ 1711:       return bool(cuts)
+ 1712:     try:
+ 1713:       notes = await self.stream(
+ 1714:           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
+ 1715:           "none",
+ 1716:           self.finish_margin,
+ 1717:       )
+ 1718:     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+ 1719:       await self.session.log(
+ 1720:           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
+ 1721:       )
+ 1722:       return bool(cuts)
+ 1723:     await self.report(notes)
+ 1724:     if notes.finish is None:
+ 1725:       await self.session.log(
+ 1726:           "context: the notes were cut short, so the turns are kept"
+ 1727:       )
+ 1728:       return bool(cuts)
+ 1729:     text = visible(notes.text)
+ 1730:     if not text:
+ 1731:       await self.session.log(
+ 1732:           "context: the notes came back empty, so the turns are kept"
+ 1733:       )
+ 1734:       return bool(cuts)
+ 1735:     if notes.finish == "length":
+ 1736:       text += "\n[the notes were cut off at the output limit]"
+ 1737:     self.messages = (
+ 1738:         self.messages[:2]
+ 1739:         + [{
+ 1740:             "role": "user",
+ 1741:             "content": (
+ 1742:                 "Your notes on the work so far (earlier "
+ 1743:                 "turns were removed to save context):\n"
+ 1744:                 + text
+ 1745:             ),
+ 1746:         }]
+ 1747:         + self.messages[cut:]
+ 1748:     )
+ 1749:     await self.session.log(f"context: replaced {cut - 2} messages with notes")
+ 1750:     self.prompt_tokens = self.estimate_prompt_tokens()
+ 1751:     return True
+ 1752: 
+ 1753:   def cut_unread(self) -> bool:
+ 1754:     """Truncates unread tool results as a last resort when context is full.
+ 1755: 
+ 1756:     Clips each unread tool output exceeding `2 * UNREAD_KEEP` to an equal share
+ 1757:     of the remaining context window (or halves it when the window size is
+ 1758:     unknown).
+ 1759: 
+ 1760:     Returns:
+ 1761:       `True` if at least one unread tool result was shortened, else `False`.
+ 1762:     """
+ 1763:     unread = [m for m in self.unread() if len(m["content"]) > 2 * UNREAD_KEEP]
+ 1764:     if not unread:
+ 1765:       return False
+ 1766:     share = None
+ 1767:     if self.context_window:
+ 1768:       rest = (
+ 1769:           self.estimate_prompt_tokens()
+ 1770:           - sum(len(m["content"]) for m in unread) // 4
+ 1771:       )
+ 1772:       share = (self.compact_at() - rest) * 4 // len(unread)
+ 1773:     for m in unread:
+ 1774:       size = len(m["content"])
+ 1775:       # a share within 100 characters of the size would barely shrink it
+ 1776:       keep = size // 2 if share is None or share >= size - 100 else share
+ 1777:       m["content"] = clip(m["content"], max(UNREAD_KEEP, keep))
+ 1778:     self.prompt_tokens = self.estimate_prompt_tokens()
+ 1779:     return True
+ 1780: 
+ 1781: 
+ 1782: async def solve(session: taskbridge.Session) -> str:
+ 1783:   """Runs `Agent` on `session` and returns the final answer.
+ 1784: 
+ 1785:   Args:
+ 1786:     session: Active task session.
+ 1787: 
+ 1788:   Returns:
+ 1789:     The final summary string returned by the agent.
+ 1790:   """
+ 1791:   print(
+ 1792:       f"task: workdir {session.workdir}, model {MODEL},"
+ 1793:       f" {len(session.mcp_servers)} MCP server(s)",
+ 1794:       file=sys.stderr,
+ 1795:   )
+
+===========================================================================
+taskbridge.py: TASK SESSION AND COMMUNICATION
+===========================================================================
+   83: class Session:
+   84:   """One task session; requests may run concurrently and await their results."""
+   85: 
+   86:   def __init__(self, ws: Any, task: dict[str, Any]):
+   87:     self.ws = ws
+   88:     self.task = task
+   89:     self.instruction: str = task["instruction"]
+   90:     self.workdir: str = task.get("workdir") or "/"
+   91:     limits, servers = task.get("limits"), task.get("mcp_servers")
+   92:     self.limits: dict[str, Any] = limits if isinstance(limits, dict) else {}
+   93:     self.mcp_servers: list[dict[str, Any]] = (
+   94:         [s for s in servers if isinstance(s, dict)]
+   95:         if isinstance(servers, list)
+   96:         else []
+   97:     )
+   98:     budget = self.limits.get("agent_timeout_sec")
+   99:     self.deadline = (
+  100:         time.monotonic() + budget
+  101:         if isinstance(budget, (int, float)) and budget > 0
+  102:         else None
+  103:     )
+  104:     self.final_message = ""
+  105:     self.cancelled = asyncio.Event()
+  106:     self._ids = itertools.count(1)
+  107:     self._waiting: dict[str, asyncio.Future[dict[str, Any]]] = {}
+  108:     self._lock = asyncio.Lock()
+  109: 
+  110:   def time_left(self) -> float | None:
+  111:     """Returns remaining seconds before the task deadline, or `None`."""
+  112:     return None if self.deadline is None else self.deadline - time.monotonic()
+  113: 
+  114:   async def send(self, message: dict[str, Any]) -> None:
+  115:     """Serializes `message` and sends it over the WebSocket.
+  116: 
+  117:     Args:
+  118:       message: Protocol message dictionary to send.
+  119:     """
+  120:     await self._send(_frame(message))
+  121: 
+  122:   async def _send(self, frame: str) -> None:
+  123:     """Sends a pre-serialized JSON frame over the WebSocket under a lock.
+  124: 
+  125:     Args:
+  126:       frame: Serialized JSON message string.
+  127:     """
+  128:     async with self._lock:
+  129:       await self.ws.send(frame)
+  130: 
+  131:   async def _read(self) -> None:
+  132:     """Reads evaluator frames and dispatches results to waiting futures.
+  133: 
+  134:     Skips frames that are not JSON objects. When reading stops due to a
+  135:     `cancel` frame, socket closure, or error, marks the session as cancelled
+  136:     and fails all pending request futures with `Cancelled`.
+  137:     """
+  138:     try:
+  139:       async for frame in self.ws:
+  140:         try:
+  141:           msg = json.loads(frame)
+  142:         except ValueError:
+  143:           msg = None
+  144:         if not isinstance(msg, dict):
+  145:           print(
+  146:               "taskbridge: skipped a frame that is not a JSON object:"
+  147:               f" {str(frame)[:200]!r}",
+  148:               file=sys.stderr,
+  149:               flush=True,
+  150:           )
+  151:           continue
+  152:         rid = msg.get("id")
+  153:         if (
+  154:             msg.get("type") == "result"
+  155:             and isinstance(rid, str)
+  156:             and rid in self._waiting
+  157:         ):
+  158:           future = self._waiting.pop(rid)
+  159:           if not future.done():
+  160:             future.set_result(msg)
+  161:         elif msg.get("type") == "cancel":
+  162:           break
+  163:     except ConnectionClosed:
+  164:       pass
+  165:     # Logged here; waiting requests are released in the finally block below.
+  166:     except Exception as exc:  # pylint: disable=broad-exception-caught
+  167:       print(
+  168:           "taskbridge: stopped reading the evaluator's messages:"
+  169:           f" {type(exc).__name__}: {exc}",
+  170:           file=sys.stderr,
+  171:           flush=True,
+  172:       )
+  173:     finally:
+  174:       self.cancelled.set()
+  175:       for future in self._waiting.values():
+  176:         if not future.done():
+  177:           future.set_exception(Cancelled())
+  178:       self._waiting.clear()
+  179: 
+  180:   async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
+  181:     """Sends one protocol request and awaits its matching result frame.
+  182: 
+  183:     Omits fields whose value is `None`.
+  184: 
+  185:     Args:
+  186:       kind: Request `type` (e.g., `exec`, `read_file`, `write_file`, `http`).
+  187:       **fields: Additional request fields to include when not `None`.
+  188: 
+  189:     Returns:
+  190:       The evaluator's `result` message dictionary.
+  191: 
+  192:     Raises:
+  193:       Cancelled: If the task is cancelled or the WebSocket closes.
+  194:       TaskError: If the serialized message exceeds `MAX_FRAME`.
+  195:     """
+  196:     if self.cancelled.is_set():
+  197:       raise Cancelled()
+  198:     rid = str(next(self._ids))
+  199:     message = {
+  200:         "type": kind,
+  201:         "id": rid,
+  202:         **{k: v for k, v in fields.items() if v is not None},
+  203:     }
+  204:     frame = _frame(message)  # a message over MAX_FRAME raises here
+  205:     future = asyncio.get_running_loop().create_future()
+  206:     self._waiting[rid] = future
+  207:     try:
+  208:       try:
+  209:         await self._send(frame)
+  210:       except ConnectionClosed:
+  211:         self.cancelled.set()
+  212:         if future.done() and not future.cancelled():
+  213:           # the reader may have failed it already: read its exception, or
+  214:           # asyncio logs it as never retrieved
+  215:           future.exception()
+  216:         raise Cancelled() from None
+  217:       return await future
+  218:     finally:
+  219:       self._waiting.pop(rid, None)
+  220: 
+
+===========================================================================
+taskbridge.py: SESSION SERVER AND CONNECTION HANDLING
+===========================================================================
+  550: async def _session(ws: Any, handler: Any) -> None:
+  551:   """Handles a single evaluator WebSocket connection from `task` to `done`.
+  552: 
+  553:   Args:
+  554:     ws: Connected WebSocket server protocol instance.
+  555:     handler: Async callable `handler(session)` returning the final message.
+  556:   """
+  557:   try:
+  558:     task = json.loads(await ws.recv())
+  559:   except ConnectionClosed:
+  560:     return
+  561:   except ValueError:
+  562:     task = None
+  563:   if (
+  564:       not isinstance(task, dict)
+  565:       or task.get("type") != "task"
+  566:       or not isinstance(task.get("instruction"), str)
+  567:   ):
+  568:     with contextlib.suppress(ConnectionClosed):
+  569:       await ws.send(
+  570:           json.dumps(
+  571:               {"type": "error", "message": "expected a task message first"}
+  572:           )
+  573:       )
+  574:     return
+  575:   session = Session(ws, task)
+  576:   reader = asyncio.create_task(
+  577:       session._read()  # pylint: disable=protected-access
+  578:   )
+  579:   work = asyncio.create_task(handler(session))
+  580:   stop = asyncio.create_task(session.cancelled.wait())
+  581:   try:
+  582:     done, _ = await asyncio.wait(
+  583:         {work, stop}, return_when=asyncio.FIRST_COMPLETED
+  584:     )
+  585:     exc = (
+  586:         work.exception()
+  587:         if work in done and not work.cancelled()
+  588:         else Cancelled()
+  589:     )
+  590:     if exc is None:
+  591:       answer = work.result()
+  592:       await session.send({
+  593:           "type": "done",
+  594:           "final_message": _final(
+  595:               answer
+  596:               if isinstance(answer, str) and answer
+  597:               else session.final_message
+  598:           ),
+  599:       })
+  600:     elif not isinstance(exc, Cancelled):
+  601:       print(
+  602:           f"harness error: {type(exc).__name__}: {exc}",
+  603:           file=sys.stderr,
+  604:           flush=True,
+  605:       )
+  606:       if session.final_message:
+  607:         # a summary written before the failure still reaches the graders, who
+  608:         # read the final message
+  609:         await session.log(
+  610:             f"harness error after its summary: {type(exc).__name__}: {exc}"[
+  611:                 :2000
+  612:             ]
+  613:         )
+  614:         await session.send(
+  615:             {"type": "done", "final_message": _final(session.final_message)}
+  616:         )
+  617:       else:
+  618:         await session.send(
+  619:             {"type": "error", "message": f"{type(exc).__name__}: {exc}"[:2000]}
+  620:         )
+  621:     else:
+  622:       # The evaluator closes the socket 10 s after cancel: give the handler 2 s
+  623:       # to return its answer, then cancel it and wait up to 6 s more.
+  624:       await asyncio.wait({work}, timeout=2)
+  625:       if not work.done():
+  626:         work.cancel()
+  627:         await asyncio.wait({work}, timeout=6)
+  628:       answer = (
+  629:           work.result()
+  630:           if work.done() and not work.cancelled() and work.exception() is None
+  631:           else None
+  632:       )
+  633:       final = (
+  634:           answer
+  635:           if isinstance(answer, str) and answer
+  636:           else session.final_message
+  637:       )
+  638:       await session.send({
+  639:           "type": "done",
+  640:           "final_message": _final(final or "(stopped: time is up)"),
+  641:       })
+  642:   except ConnectionClosed:
+  643:     pass
+  644:   finally:
+  645:     for t in (work, stop, reader):
+  646:       t.cancel()
+  647: 
+  648: 
+  649: async def serve_forever(handler: Any, port: int | None = None) -> None:
+  650:   """Listens for evaluator WebSocket connections on `port` indefinitely.
+  651: 
+  652:   Args:
+  653:     handler: Async callable `handler(session)` invoked per task connection.
+  654:     port: TCP port to listen on (defaults to `$PORT` or `8765`).
+  655:   """
+  656:   port = int(port or os.environ.get("PORT", 8765))
+  657: 
+  658:   async def on_connect(ws):
+  659:     await _session(ws, handler)
+  660: 
+  661:   async with _ws_serve(
+  662:       on_connect, "0.0.0.0", port, max_size=MAX_FRAME, ping_interval=None
+  663:   ):
+  664:     print(f"listening on {port}", flush=True)
+  665:     await asyncio.Future()
+  666: 
+  667: 
+  668: def run(handler: Any, port: int | None = None) -> None:
+  669:   """Serves `handler(session)` on `$PORT` until interrupted.
+  670: 
+  671:   Args:
+  672:     handler: Async callable `handler(session)` returning the final message.
+  673:     port: Optional TCP port override (defaults to `$PORT` or `8765`).
+  674:   """
+  675:   with contextlib.suppress(KeyboardInterrupt):
+  676:     asyncio.run(serve_forever(handler, port))
+  677: 
+  678: 
+  679: class Relay:

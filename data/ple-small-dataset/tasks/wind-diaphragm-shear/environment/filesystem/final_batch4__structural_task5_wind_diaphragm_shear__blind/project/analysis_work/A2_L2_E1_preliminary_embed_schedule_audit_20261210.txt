@@ -1,0 +1,55 @@
+A2 L2 E1 PRELIMINARY EMBED SCHEDULE AUDIT
+==============================================================================
+Basis: L2 diaphragm analysis, 0.6W ASD, all 12 wind scenarios.
+Demand: maximum absolute panel roof reaction, formed by summing absolute
+stiffness-allocated pier reactions within each panel and scenario.
+
+PRELIMINARY SCHEDULING RULES
+- E1 allowable shear per embed: 4.20 kip.
+- Maximum assumed embed spacing: 8.00 ft.
+- Minimum embeds per panel: 2.
+- Capacity count = ceil(panel reaction / 4.20 kip).
+- Spacing count = ceil(panel length / 8.00 ft) + 1.
+- Scheduled count = maximum of capacity, spacing, and minimum counts.
+- Layout assumes equal spacing with embeds at both panel ends.
+- Edge distances, embed type, anchorage development, and panel reinforcement
+  are not established by this calculation and require vendor/detail confirmation.
+
+INPUT VALIDATION
+- Current wind geometry panels: 63.
+- Panel reaction envelope records: 63.
+- Reaction detail records: 876.
+- Scenarios in reaction detail: 12 (W01, W02, W03, W04, W05, W06, W07, W08, W09, W10, W11, W12).
+- Every panel envelope independently reconciled to detailed allocated reactions: PASS.
+
+RESULTS
+- Panels scheduled: 63.
+- Total preliminary E1 embeds: 197.
+- Installed unit cost used: $185.00 per embed.
+- Preliminary total E1 embed cost: $36,445.00.
+- Maximum panel roof reaction: 4.874407 kip.
+- Maximum embed spacing: 8.0000 ft.
+- Maximum individual embed utilization: 38.6858%.
+- Governing embed-capacity panel: S07 / W05.
+- Governing panel reaction: 4.874407 kip.
+- Governing scheduled embed count: 3.
+
+LIMITATIONS
+- This is the diaphragm-to-precast-panel E1 connection only.
+- It does not check B1 panel base shear capacity.
+- It does not calculate T1 tie-down uplift or wall overturning.
+- It does not establish concrete breakout, embed steel, weld, edge-distance,
+  reinforcement, or local panel capacity.
+- The 8-ft spacing rule is interpreted as maximum center-to-center spacing
+  with the first and last embeds at the panel ends. Confirm vendor detailing.
+- The source precast schedule is a 2024 fabrication issue and is not treated
+  as current geometry; panel lengths are taken from the current wind panel geometry.
+
+CHECKS
+- Panel count and geometry matching: PASS.
+- Reaction envelope vs detailed allocation: PASS.
+- E1 embed shear capacity: PASS for preliminary scheduled count.
+- Maximum spacing: PASS under stated endpoint layout assumption.
+- Minimum embed count: PASS.
+
+This report is a preliminary connection schedule, not a construction release.

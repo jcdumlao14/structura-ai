@@ -1,0 +1,59 @@
+========================================================================================
+BUILDING A2 STRUCTURAL INPUT PREFLIGHT
+========================================================================================
+L1: nodes=445, Q4=396, bars=130, bar placeholders=130, pier springs=73, combined springs=66
+  bar types: {'CHORD': 84, 'COLLECTOR': 32, 'OPENING_COLLECTOR': 14}
+  zones: {'Z11': 36, 'Z12': 36, 'Z13': 36, 'Z21': 36, 'Z22': 32, 'Z23': 34, 'Z31': 36, 'Z32': 32, 'Z33': 34, 'Z41': 36, 'Z42': 36, 'Z43': 12}
+L2: nodes=1682, Q4=1584, bars=260, bar placeholders=260, pier springs=73, combined springs=72
+  bar types: {'CHORD': 168, 'COLLECTOR': 64, 'OPENING_COLLECTOR': 28}
+  zones: {'Z11': 144, 'Z12': 144, 'Z13': 144, 'Z21': 144, 'Z22': 128, 'Z23': 136, 'Z31': 144, 'Z32': 128, 'Z33': 136, 'Z41': 144, 'Z42': 144, 'Z43': 48}
+L3: nodes=6532, Q4=6336, bars=520, bar placeholders=520, pier springs=73, combined springs=73
+  bar types: {'CHORD': 336, 'COLLECTOR': 128, 'OPENING_COLLECTOR': 56}
+  zones: {'Z11': 576, 'Z12': 576, 'Z13': 576, 'Z21': 576, 'Z22': 512, 'Z23': 544, 'Z31': 576, 'Z32': 512, 'Z33': 544, 'Z41': 576, 'Z42': 576, 'Z43': 192}
+L1 load cases:
+  W01: rows=84, Fx=1.665784, Fy=-181.178756, Mz=-22057.089124 kip-ft
+  W02: rows=84, Fx=-93.615400, Fy=-163.758766, Mz=-13396.007658 kip-ft
+  W03: rows=84, Fx=-104.441120, Fy=2.429358, Mz=7197.876763 kip-ft
+  W04: rows=84, Fx=-93.515086, Fy=163.276626, Mz=26188.829570 kip-ft
+  W05: rows=84, Fx=1.744645, Fy=181.145537, Mz=21397.264198 kip-ft
+  W06: rows=84, Fx=95.674753, Fy=162.845073, Mz=13147.398793 kip-ft
+  W07: rows=84, Fx=106.603370, Fy=2.910896, Mz=-6516.420442 kip-ft
+  W08: rows=84, Fx=94.693503, Fy=-164.430682, Mz=-26371.788015 kip-ft
+  W09: rows=445, Fx=1.249338, Fy=-135.884067, Mz=-10020.381627 kip-ft
+  W10: rows=445, Fx=1.249338, Fy=-135.884067, Mz=-23065.252059 kip-ft
+  W11: rows=445, Fx=-78.330840, Fy=1.822019, Mz=8218.317812 kip-ft
+  W12: rows=445, Fx=-78.330840, Fy=1.822019, Mz=2578.497332 kip-ft
+L2 load cases:
+  W01: rows=168, Fx=1.665784, Fy=-181.178756, Mz=-22057.089124 kip-ft
+  W02: rows=168, Fx=-93.615400, Fy=-163.758766, Mz=-13396.007658 kip-ft
+  W03: rows=168, Fx=-104.441120, Fy=2.429358, Mz=7197.876763 kip-ft
+  W04: rows=168, Fx=-93.515086, Fy=163.276626, Mz=26188.829570 kip-ft
+  W05: rows=168, Fx=1.744645, Fy=181.145537, Mz=21397.264198 kip-ft
+  W06: rows=168, Fx=95.674753, Fy=162.845073, Mz=13147.398793 kip-ft
+  W07: rows=168, Fx=106.603370, Fy=2.910896, Mz=-6516.420442 kip-ft
+  W08: rows=168, Fx=94.693503, Fy=-164.430682, Mz=-26371.788015 kip-ft
+  W09: rows=1682, Fx=1.249338, Fy=-135.884067, Mz=-10020.381627 kip-ft
+  W10: rows=1682, Fx=1.249338, Fy=-135.884067, Mz=-23065.252059 kip-ft
+  W11: rows=1682, Fx=-78.330840, Fy=1.822018, Mz=8218.317812 kip-ft
+  W12: rows=1682, Fx=-78.330840, Fy=1.822018, Mz=2578.497332 kip-ft
+L3 load cases:
+  W01: rows=336, Fx=1.665784, Fy=-181.178756, Mz=-22057.089124 kip-ft
+  W02: rows=336, Fx=-93.615400, Fy=-163.758766, Mz=-13396.007658 kip-ft
+  W03: rows=336, Fx=-104.441120, Fy=2.429358, Mz=7197.876763 kip-ft
+  W04: rows=336, Fx=-93.515086, Fy=163.276626, Mz=26188.829570 kip-ft
+  W05: rows=336, Fx=1.744645, Fy=181.145537, Mz=21397.264198 kip-ft
+  W06: rows=336, Fx=95.674753, Fy=162.845073, Mz=13147.398793 kip-ft
+  W07: rows=336, Fx=106.603370, Fy=2.910896, Mz=-6516.420442 kip-ft
+  W08: rows=336, Fx=94.693503, Fy=-164.430682, Mz=-26371.788015 kip-ft
+  W09: rows=6532, Fx=1.249338, Fy=-135.884067, Mz=-10020.381627 kip-ft
+  W10: rows=6532, Fx=1.249338, Fy=-135.884067, Mz=-23065.252059 kip-ft
+  W11: rows=6532, Fx=-78.330840, Fy=1.822018, Mz=8218.317812 kip-ft
+  W12: rows=6532, Fx=-78.330840, Fy=1.822018, Mz=2578.497332 kip-ft
+Deck candidate rows: 192
+Deck products: 16
+Deck zones: 12
+
+STATUS: PASS
+ERRORS: 0
+
+No original project input files were modified.

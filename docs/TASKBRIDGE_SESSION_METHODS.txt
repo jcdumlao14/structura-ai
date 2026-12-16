@@ -1,0 +1,372 @@
+TASKBRIDGE SESSION — EXACT IMPLEMENTATION
+===========================================================================
+
+METHOD: __init__ | ASYNC: False
+SIGNATURE: self, ws: Any, task: dict[str, Any]
+---------------------------------------------------------------------------
+86:   def __init__(self, ws: Any, task: dict[str, Any]):
+87:     self.ws = ws
+88:     self.task = task
+89:     self.instruction: str = task["instruction"]
+90:     self.workdir: str = task.get("workdir") or "/"
+91:     limits, servers = task.get("limits"), task.get("mcp_servers")
+92:     self.limits: dict[str, Any] = limits if isinstance(limits, dict) else {}
+93:     self.mcp_servers: list[dict[str, Any]] = (
+94:         [s for s in servers if isinstance(s, dict)]
+95:         if isinstance(servers, list)
+96:         else []
+97:     )
+98:     budget = self.limits.get("agent_timeout_sec")
+99:     self.deadline = (
+100:         time.monotonic() + budget
+101:         if isinstance(budget, (int, float)) and budget > 0
+102:         else None
+103:     )
+104:     self.final_message = ""
+105:     self.cancelled = asyncio.Event()
+106:     self._ids = itertools.count(1)
+107:     self._waiting: dict[str, asyncio.Future[dict[str, Any]]] = {}
+108:     self._lock = asyncio.Lock()
+
+METHOD: time_left | ASYNC: False
+SIGNATURE: self
+---------------------------------------------------------------------------
+110:   def time_left(self) -> float | None:
+111:     """Returns remaining seconds before the task deadline, or `None`."""
+112:     return None if self.deadline is None else self.deadline - time.monotonic()
+
+METHOD: send | ASYNC: True
+SIGNATURE: self, message: dict[str, Any]
+---------------------------------------------------------------------------
+114:   async def send(self, message: dict[str, Any]) -> None:
+115:     """Serializes `message` and sends it over the WebSocket.
+116: 
+117:     Args:
+118:       message: Protocol message dictionary to send.
+119:     """
+120:     await self._send(_frame(message))
+
+METHOD: _send | ASYNC: True
+SIGNATURE: self, frame: str
+---------------------------------------------------------------------------
+122:   async def _send(self, frame: str) -> None:
+123:     """Sends a pre-serialized JSON frame over the WebSocket under a lock.
+124: 
+125:     Args:
+126:       frame: Serialized JSON message string.
+127:     """
+128:     async with self._lock:
+129:       await self.ws.send(frame)
+
+METHOD: _read | ASYNC: True
+SIGNATURE: self
+---------------------------------------------------------------------------
+131:   async def _read(self) -> None:
+132:     """Reads evaluator frames and dispatches results to waiting futures.
+133: 
+134:     Skips frames that are not JSON objects. When reading stops due to a
+135:     `cancel` frame, socket closure, or error, marks the session as cancelled
+136:     and fails all pending request futures with `Cancelled`.
+137:     """
+138:     try:
+139:       async for frame in self.ws:
+140:         try:
+141:           msg = json.loads(frame)
+142:         except ValueError:
+143:           msg = None
+144:         if not isinstance(msg, dict):
+145:           print(
+146:               "taskbridge: skipped a frame that is not a JSON object:"
+147:               f" {str(frame)[:200]!r}",
+148:               file=sys.stderr,
+149:               flush=True,
+150:           )
+151:           continue
+152:         rid = msg.get("id")
+153:         if (
+154:             msg.get("type") == "result"
+155:             and isinstance(rid, str)
+156:             and rid in self._waiting
+157:         ):
+158:           future = self._waiting.pop(rid)
+159:           if not future.done():
+160:             future.set_result(msg)
+161:         elif msg.get("type") == "cancel":
+162:           break
+163:     except ConnectionClosed:
+164:       pass
+165:     # Logged here; waiting requests are released in the finally block below.
+166:     except Exception as exc:  # pylint: disable=broad-exception-caught
+167:       print(
+168:           "taskbridge: stopped reading the evaluator's messages:"
+169:           f" {type(exc).__name__}: {exc}",
+170:           file=sys.stderr,
+171:           flush=True,
+172:       )
+173:     finally:
+174:       self.cancelled.set()
+175:       for future in self._waiting.values():
+176:         if not future.done():
+177:           future.set_exception(Cancelled())
+178:       self._waiting.clear()
+
+METHOD: request | ASYNC: True
+SIGNATURE: self, kind: str, **fields: Any
+---------------------------------------------------------------------------
+180:   async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
+181:     """Sends one protocol request and awaits its matching result frame.
+182: 
+183:     Omits fields whose value is `None`.
+184: 
+185:     Args:
+186:       kind: Request `type` (e.g., `exec`, `read_file`, `write_file`, `http`).
+187:       **fields: Additional request fields to include when not `None`.
+188: 
+189:     Returns:
+190:       The evaluator's `result` message dictionary.
+191: 
+192:     Raises:
+193:       Cancelled: If the task is cancelled or the WebSocket closes.
+194:       TaskError: If the serialized message exceeds `MAX_FRAME`.
+195:     """
+196:     if self.cancelled.is_set():
+197:       raise Cancelled()
+198:     rid = str(next(self._ids))
+199:     message = {
+200:         "type": kind,
+201:         "id": rid,
+202:         **{k: v for k, v in fields.items() if v is not None},
+203:     }
+204:     frame = _frame(message)  # a message over MAX_FRAME raises here
+205:     future = asyncio.get_running_loop().create_future()
+206:     self._waiting[rid] = future
+207:     try:
+208:       try:
+209:         await self._send(frame)
+210:       except ConnectionClosed:
+211:         self.cancelled.set()
+212:         if future.done() and not future.cancelled():
+213:           # the reader may have failed it already: read its exception, or
+214:           # asyncio logs it as never retrieved
+215:           future.exception()
+216:         raise Cancelled() from None
+217:       return await future
+218:     finally:
+219:       self._waiting.pop(rid, None)
+
+METHOD: exec | ASYNC: True
+SIGNATURE: self, command: str, timeout_sec: int=120
+---------------------------------------------------------------------------
+221:   async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
+222:     """Runs `bash -c command` inside the task container in `workdir`.
+223: 
+224:     Args:
+225:       command: Shell command string to execute.
+226:       timeout_sec: Timeout in seconds (clamped to `1..MAX_TIMEOUT_SEC`).
+227: 
+228:     Returns:
+229:       Result dictionary with `exit_code`, `output`, `truncated`, and
+230:       `timed_out`.
+231: 
+232:     Raises:
+233:       TaskError: If the command is invalid or the evaluator reports an error.
+234:       Cancelled: If the session is cancelled while waiting.
+235:     """
+236:     result = await self.request(
+237:         "exec",
+238:         command=_text("exec: the command", command),
+239:         timeout_sec=_seconds(timeout_sec),
+240:     )
+241:     if not result.get("ok", True):
+242:       raise TaskError(result.get("error"))
+243:     return result
+
+METHOD: read_file | ASYNC: True
+SIGNATURE: self, path: str
+---------------------------------------------------------------------------
+245:   async def read_file(self, path: str) -> bytes:
+246:     """Reads the entire contents of `path` from the task container.
+247: 
+248:     Args:
+249:       path: File path inside the task container.
+250: 
+251:     Returns:
+252:       Raw bytes of the file.
+253: 
+254:     Raises:
+255:       TaskError: If the read fails or the file exceeds the 10 MB single-read
+256:         limit.
+257:       Cancelled: If the session is cancelled while waiting.
+258:     """
+259:     result = await self.read_result(path)
+260:     if not result.get("ok"):
+261:       raise TaskError(result.get("error"))
+262:     if result.get("truncated"):
+263:       raise TaskError(
+264:           f"{path} is {result.get('size')} bytes, over the 10 MB a read"
+265:           " returns; read it in parts"
+266:       )
+267:     return base64.b64decode(result["content_b64"])
+
+METHOD: read_result | ASYNC: True
+SIGNATURE: self, path: str
+---------------------------------------------------------------------------
+269:   async def read_result(self, path: str) -> dict[str, Any]:
+270:     """Sends a `read_file` request and returns the raw evaluator result.
+271: 
+272:     Args:
+273:       path: File path inside the task container.
+274: 
+275:     Returns:
+276:       Evaluator result dictionary with `ok`, `content_b64`, `size`, and
+277:       `truncated` (or `error`).
+278:     """
+279:     return await self.request(
+280:         "read_file", path=_text("read_file: the path", path)
+281:     )
+
+METHOD: write_file | ASYNC: True
+SIGNATURE: self, path: str, data: bytes | str, append: bool=False
+---------------------------------------------------------------------------
+283:   async def write_file(
+284:       self, path: str, data: bytes | str, append: bool = False
+285:   ) -> int:
+286:     """Writes `data` to `path` in the task container in `WRITE_CHUNK` parts.
+287: 
+288:     Args:
+289:       path: Destination path inside the task container.
+290:       data: Bytes or UTF-8 string content to write.
+291:       append: Whether to append to an existing file instead of overwriting.
+292: 
+293:     Returns:
+294:       The resulting file size in bytes as reported by the evaluator.
+295: 
+296:     Raises:
+297:       TaskError: If `path` or `data` is invalid or the write fails.
+298:       Cancelled: If the session is cancelled while waiting.
+299:     """
+300:     path = _text("write_file: the path", path)
+301:     if not isinstance(data, (bytes, bytearray, str)):
+302:       raise TaskError("write_file: the data is bytes or text")
+303:     data = data.encode() if isinstance(data, str) else bytes(data)
+304:     size = 0
+305:     for start in range(0, max(len(data), 1), WRITE_CHUNK):
+306:       chunk = data[start : start + WRITE_CHUNK]
+307:       result = await self.request(
+308:           "write_file",
+309:           path=path,
+310:           append=bool(append) or start > 0,
+311:           content_b64=base64.b64encode(chunk).decode(),
+312:       )
+313:       if not result.get("ok"):
+314:         raise TaskError(result.get("error"))
+315:       size = result.get("size", size)
+316:     return size
+
+METHOD: http | ASYNC: True
+SIGNATURE: self, url: str, method: str='POST', headers: dict[str, str] | None=None, body: bytes=b'', timeout_sec: int=120
+---------------------------------------------------------------------------
+318:   async def http(
+319:       self,
+320:       url: str,
+321:       method: str = "POST",
+322:       headers: dict[str, str] | None = None,
+323:       body: bytes = b"",
+324:       timeout_sec: int = 120,
+325:   ) -> dict[str, Any]:
+326:     """Performs an HTTP request inside the task container to an MCP server.
+327: 
+328:     Args:
+329:       url: Target URL under one of the task's `mcp_servers`.
+330:       method: HTTP method (`GET`, `POST`, `DELETE`, `PUT`, `PATCH`, `HEAD`,
+331:         `OPTIONS`).
+332:       headers: Optional mapping of HTTP request header names to values.
+333:       body: Request body bytes (at most `MAX_HTTP_BYTES`).
+334:       timeout_sec: Request timeout in seconds.
+335: 
+336:     Returns:
+337:       A dictionary with `status`, `headers`, `body` (bytes), and `truncated`.
+338: 
+339:     Raises:
+340:       TaskError: If the request parameters are disallowed or the evaluator
+341:         returns `ok: false`.
+342:       Cancelled: If the session is cancelled while waiting.
+343:     """
+344:     url = _text("http: the url", url)
+345:     if not mcp_allows(url, self.mcp_servers):
+346:       raise TaskError(
+347:           f"http: {url} is not one of the task's MCP servers, nor a path"
+348:           " under one"
+349:       )
+350:     method = str(method or "GET").upper()
+351:     if method not in HTTP_METHODS:
+352:       raise TaskError(f"http: the method is one of {', '.join(HTTP_METHODS)}")
+353:     headers = headers or {}
+354:     if not isinstance(headers, dict) or not all(
+355:         isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+356:     ):
+357:       raise TaskError("http: the headers are names and values, as text")
+358:     for k, v in headers.items():
+359:       _text("http: a header", f"{k}:{v}")
+360:     if not isinstance(body, (bytes, bytearray)):
+361:       raise TaskError("http: the body is bytes")
+362:     if len(body) > MAX_HTTP_BYTES:
+363:       raise TaskError(
+364:           f"http: the body is {len(body)} bytes, over the {MAX_HTTP_BYTES} an"
+365:           " http request carries"
+366:       )
+367:     result = await self.request(
+368:         "http",
+369:         url=url,
+370:         method=method,
+371:         headers=headers,
+372:         timeout_sec=_seconds(timeout_sec),
+373:         body_b64=base64.b64encode(body).decode(),
+374:     )
+375:     if not result.get("ok", True):
+376:       raise TaskError(result.get("error"))
+377:     return {
+378:         "status": result["status"],
+379:         "headers": result.get("headers") or {},
+380:         "body": base64.b64decode(result.get("body_b64") or ""),
+381:         "truncated": bool(result.get("truncated")),
+382:     }
+
+METHOD: log | ASYNC: True
+SIGNATURE: self, text: str
+---------------------------------------------------------------------------
+384:   async def log(self, text: str) -> None:
+385:     """Sends a progress log message (up to 20,000 characters) to the evaluator.
+386: 
+387:     Args:
+388:       text: Log message string.
+389:     """
+390:     with contextlib.suppress(ConnectionClosed):
+391:       await self.send({"type": "log", "text": text[:20000]})
+
+METHOD: usage | ASYNC: True
+SIGNATURE: self, model: str, input_tokens: int=0, output_tokens: int=0, cache_read_tokens: int=0
+---------------------------------------------------------------------------
+393:   async def usage(
+394:       self,
+395:       model: str,
+396:       input_tokens: int = 0,
+397:       output_tokens: int = 0,
+398:       cache_read_tokens: int = 0,
+399:   ) -> None:
+400:     """Reports token usage for a model call to the evaluator.
+401: 
+402:     Args:
+403:       model: Model identifier string.
+404:       input_tokens: Total input/prompt tokens (including cache reads/writes).
+405:       output_tokens: Output/completion tokens.
+406:       cache_read_tokens: Cached input tokens read.
+407:     """
+408:     with contextlib.suppress(ConnectionClosed):
+409:       await self.send({
+410:           "type": "usage",
+411:           "model": model,
+412:           "input_tokens": positive_int(input_tokens, 0),
+413:           "output_tokens": positive_int(output_tokens, 0),
+414:           "cache_read_tokens": positive_int(cache_read_tokens, 0),
+415:       })

@@ -1,0 +1,409 @@
+
+===============================================================================
+TOOL DEFINITIONS AND SYSTEM HELPERS
+===============================================================================
+164: def tool(
+165:     name: str, description: str, required: list[str], **properties: Any
+166: ) -> dict[str, Any]:
+167:   """Builds an OpenAI function-tool definition dictionary.
+168: 
+169:   Args:
+170:     name: Tool function name.
+171:     description: Human-readable tool description.
+172:     required: List of required parameter names.
+173:     **properties: Parameter JSON Schema definitions keyed by parameter name.
+174: 
+175:   Returns:
+176:     An OpenAI function-tool specification dictionary.
+177:   """
+178:   return {
+179:       "type": "function",
+180:       "function": {
+181:           "name": name,
+182:           "description": description,
+183:           "parameters": {
+184:               "type": "object",
+185:               "properties": properties,
+186:               "required": required,
+187:           },
+188:       },
+189:   }
+190: 
+191: 
+192: TOOLS = [
+193:     tool(
+194:         "bash",
+195:         "Run a bash command in the task container and return its exit code and"
+196:         " output. Each call starts a new shell in the working directory: only"
+197:         " files persist between calls.",
+198:         ["command"],
+199:         command={"type": "string"},
+200:         timeout_sec={
+201:             "type": "integer",
+202:             "description": (
+203:                 "Stop the command after this many seconds (default 120)."
+204:             ),
+205:         },
+206:     ),
+207:     tool(
+208:         "read_file",
+209:         "Read a text file from the task container.",
+210:         ["path"],
+211:         path={"type": "string"},
+212:     ),
+213:     tool(
+214:         "write_file",
+215:         "Create or overwrite a file in the task container; parent directories"
+216:         " are created.",
+217:         ["path", "content"],
+218:         path={"type": "string"},
+219:         content={"type": "string"},
+220:         append={
+221:             "type": "boolean",
+222:             "description": (
+223:                 "Add to the end of the file instead (write a large file in"
+224:                 " parts)."
+225:             ),
+226:         },
+227:     ),
+228:     tool(
+229:         "edit_file",
+230:         "Replace exact text in a file. old_text must occur exactly once unless"
+
+===============================================================================
+MCP CONNECTION AND DISCOVERY
+===============================================================================
+951:   async def connect_mcp(self) -> str:
+952:     """Connects to the task's MCP servers and registers their tools.
+953: 
+954:     Exposes a small set of MCP tools directly as OpenAI functions; for larger
+955:     tool sets, lists their names in the system prompt and exposes `mcp_find`
+956:     and `mcp_call`.
+957: 
+958:     Returns:
+959:       The system-prompt section describing the available MCP tools.
+960:     """
+961:     for spec in self.session.mcp_servers:
+962:       server = MCPServer(self.session, spec)
+963:       try:
+964:         await server.start()
+965:       except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+966:         await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+967:         continue
+968:       for t in server.tools:
+969:         name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+970:         self.mcp[unique_name(name, self.mcp)] = (server, t)
+971:       await self.session.log(
+972:           f"MCP server {server.name}: {len(server.tools)} tools"
+973:       )
+974:     if not self.mcp:
+975:       return ""
+976:     functions = [
+977:         {
+978:             "type": "function",
+979:             "function": {
+980:                 "name": name,
+981:                 "description": (t.get("description") or t["name"])[:1024],
+982:                 "parameters": (
+983:                     {
+984:                         k: v
+985:                         for k, v in (t.get("inputSchema") or {}).items()
+986:                         if k != "$schema"
+987:                     }
+988:                     or {"type": "object", "properties": {}}
+989:                 ),
+990:             },
+991:         }
+992:         for name, (_, t) in self.mcp.items()
+993:     ]
+994:     if (
+995:         len(json.dumps(functions)) <= DIRECT_MCP_CHARS
+996:         and len(self.tools) + len(functions) <= MAX_TOOLS
+997:     ):
+998:       self.tools += functions
+999:       return MCP_DIRECT
+1000:     self.tools += MCP_TOOLS
+1001:     servers: dict[str, list[str]] = {}
+1002:     for name, (server, _) in self.mcp.items():
+1003:       servers.setdefault(server.name, []).append(name)
+1004:     return MCP_CATALOG.format(
+1005:         catalog="\n".join(
+1006:             f"{s}: {', '.join(names)}" for s, names in servers.items()
+1007:         )
+1008:     )
+1009: 
+1010:   def find_mcp(self, query: str) -> str:
+1011:     """Finds MCP tools matching `query` and formats their schemas.
+1012: 
+1013:     Returns as many matching tool schemas as fit within `TOOL_RESULT_CHARS`
+1014:     (always at least one, without truncating any individual schema).
+1015: 
+1016:     Args:
+1017:       query: Tool name or search keywords.
+1018: 
+1019:     Returns:
+1020:       Formatted descriptions and JSON parameter schemas of matching tools.
+1021:     """
+1022:     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+1023: 
+1024:     def score(item):
+
+===============================================================================
+PATH VALIDATION AND FILE OPERATIONS
+===============================================================================
+1545:   def path(self, path: str) -> str:
+1546:     """Resolves `path` relative to `self.session.workdir` if not absolute.
+1547: 
+1548:     Args:
+1549:       path: Absolute or workdir-relative file path.
+1550: 
+1551:     Returns:
+1552:       The resolved container path string.
+1553:     """
+1554:     return (
+1555:         path
+1556:         if path.startswith("/")
+1557:         else posixpath.join(self.session.workdir, path)
+1558:     )
+1559: 
+1560:   async def bash(self, command: str, timeout_sec: int = 120) -> str:
+1561:     """Executes `command` with bash in the task container.
+1562: 
+1563:     Args:
+1564:       command: Shell command string to run.
+1565:       timeout_sec: Timeout in seconds, cut to end before the time kept for the
+1566:         final summary.
+1567: 
+1568:     Returns:
+1569:       Formatted exit code and command output string.
+1570:     """
+1571:     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
+1572:     left = self.session.time_left()
+1573:     if left is not None:
+1574:       cap = min(cap, max(1, int(left - self.finish_margin)))
+1575:     result = await self.session.exec(
+1576:         command, taskbridge.positive_int(timeout_sec, 120, cap)
+1577:     )
+1578:     note = " (timed out)" if result.get("timed_out") else ""
+1579:     return (
+1580:         "exit code"
+1581:         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+1582:     )
+1583: 
+1584:   async def read_file(self, path: str) -> str:
+1585:     """Reads a UTF-8 text file from `path` in the task container.
+1586: 
+1587:     Args:
+1588:       path: File path inside the task container.
+1589: 
+1590:     Returns:
+1591:       Decoded file contents, or a notice if the file is binary or empty.
+1592:     """
+1593:     data = await self.session.read_file(self.path(path))
+1594:     if b"\0" in data[:8192]:
+1595:       return (
+1596:           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
+1597:           " (python3, unzip -l, ...)"
+1598:       )
+1599:     return data.decode("utf-8", "replace") or "(empty file)"
+1600: 
+1601:   async def write_file(
+1602:       self, path: str, content: str, append: bool = False
+1603:   ) -> str:
+1604:     """Writes or appends `content` to `path` in the task container.
+1605: 
+1606:     Args:
+1607:       path: Destination file path inside the task container.
+1608:       content: Text content to write.
+1609:       append: Whether to append to the file instead of overwriting.
+1610: 
+1611:     Returns:
+1612:       Confirmation string with the resulting file size in bytes.
+1613:     """
+1614:     size = await self.session.write_file(
+1615:         self.path(path), content, append=bool(append)
+1616:     )
+1617:     return f"{path} now holds {size} bytes"
+1618: 
+1619:   async def edit_file(
+1620:       self, path: str, old_text: str, new_text: str, replace_all: bool = False
+1621:   ) -> str:
+1622:     """Replaces `old_text` with `new_text` in `path` inside the task container.
+1623: 
+1624:     Args:
+1625:       path: Target file path inside the task container.
+1626:       old_text: Substring to search for.
+1627:       new_text: Replacement string.
+1628:       replace_all: Whether to replace all occurrences instead of requiring one.
+1629: 
+1630:     Returns:
+1631:       Confirmation string or an error message if `old_text` is missing or
+1632:       ambiguous.
+1633:     """
+1634:     text = (await self.session.read_file(self.path(path))).decode("utf-8")
+1635:     count = text.count(old_text) if old_text else 0
+1636:     if count == 0:
+1637:       return f"error: old_text was not found in {path}"
+1638:     if count > 1 and not replace_all:
+1639:       return (
+1640:           f"error: old_text occurs {count} times in {path}; add context to make"
+1641:           " it unique, or set replace_all"
+1642:       )
+1643:     await self.session.write_file(
+1644:         self.path(path),
+1645:         text.replace(old_text, new_text, -1 if replace_all else 1),
+1646:     )
+1647:     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+1648: 
+1649:   def unread(self) -> list[dict[str, Any]]:
+1650:     """Returns tool result messages appended after the last assistant turn.
+1651: 
+1652:     Returns:
+1653:       List of unread `"tool"` role message dictionaries.
+1654:     """
+1655:     last = max(
+1656:         (n for n, m in enumerate(self.messages) if m["role"] == "assistant"),
+1657:         default=0,
+1658:     )
+1659:     return [m for m in self.messages[last:] if m["role"] == "tool"]
+1660: 
+1661:   async def compact(self, force: bool = False) -> bool:
+
+===============================================================================
+PROJECT FILE: harness.py
+===============================================================================
+"""STRUCTURA AI evidence ledger."""
+
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+import json
+
+
+@dataclass
+class EvidenceRecord:
+    evidence_id: str
+    source_file: str
+    location: str
+    claim: str
+    value: Any = None
+    unit: str | None = None
+
+
+class EvidenceLedger:
+    """Stores traceable evidence used in engineering decisions."""
+
+    def __init__(self):
+        self.records: dict[str, EvidenceRecord] = {}
+
+    def add(self, record: EvidenceRecord) -> None:
+        if not record.evidence_id.strip():
+            raise ValueError("Evidence ID cannot be empty.")
+        if not record.source_file.strip():
+            raise ValueError("Source file cannot be empty.")
+        if record.evidence_id in self.records:
+            raise ValueError(
+                f"Duplicate evidence ID: {record.evidence_id}"
+            )
+        self.records[record.evidence_id] = record
+
+    def get(self, evidence_id: str) -> EvidenceRecord:
+        return self.records[evidence_id]
+
+    def validate(self) -> list[str]:
+        errors = []
+        for key, record in self.records.items():
+            if key != record.evidence_id:
+                errors.append(f"{key}: evidence ID mismatch")
+            if not record.claim.strip():
+                errors.append(f"{key}: missing claim")
+            if not record.location.strip():
+                errors.append(f"{key}: missing source location")
+        return errors
+
+    def export(self, path: str | Path) -> None:
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        payload = [asdict(item) for item in self.records.values()]
+        destination.write_text(
+            json.dumps(payload, indent=2),
+            encoding="utf-8",
+        )
+
+===============================================================================
+PROJECT FILE: src/structura/planner.py
+===============================================================================
+"""Engineering task planning.
+
+Planning logic will be integrated after inspecting the PLE protocol.
+"""
+
+===============================================================================
+PROJECT FILE: src/structura/unit_guard.py
+===============================================================================
+"""Engineering dimensional and unit validation."""
+
+===============================================================================
+PROJECT FILE: src/structura/verifier.py
+===============================================================================
+"""Independent engineering verification.
+
+Deterministic calculation and constraint checks will be added here.
+"""
+
+===============================================================================
+PROJECT FILE: src/structura/recovery.py
+===============================================================================
+"""Deadline-aware failure recovery."""
+
+===============================================================================
+PROJECT FILE: tests/test_evidence.py
+===============================================================================
+import tempfile
+import unittest
+from pathlib import Path
+
+from harness import EvidenceLedger, EvidenceRecord
+
+
+class EvidenceLedgerTests(unittest.TestCase):
+
+    def test_add_and_retrieve(self):
+        ledger = EvidenceLedger()
+        record = EvidenceRecord(
+            "E001", "design.pdf", "Page 4",
+            "Beam length", 5.0, "m"
+        )
+        ledger.add(record)
+        self.assertEqual(ledger.get("E001").value, 5.0)
+        self.assertEqual(ledger.validate(), [])
+
+    def test_duplicate_evidence_rejected(self):
+        ledger = EvidenceLedger()
+        record = EvidenceRecord(
+            "E001", "design.pdf", "Page 1", "Load"
+        )
+        ledger.add(record)
+        with self.assertRaises(ValueError):
+            ledger.add(record)
+
+    def test_missing_source_location(self):
+        ledger = EvidenceLedger()
+        ledger.add(EvidenceRecord(
+            "E002", "design.pdf", "", "Load"
+        ))
+        self.assertTrue(ledger.validate())
+
+    def test_export(self):
+        ledger = EvidenceLedger()
+        ledger.add(EvidenceRecord(
+            "E003", "design.pdf", "Page 2", "Load"
+        ))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "evidence.json"
+            ledger.export(output)
+            self.assertTrue(output.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

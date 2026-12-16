@@ -1,0 +1,55 @@
+L2 D22-36/4-2 — ASD DECK SHEAR CAPACITY AUDIT
+====================================================
+Load basis: 0.6W ASD
+Deck code: D22-36/4-2
+Scenarios: 12
+Elements per scenario: 1584
+Total element-scenario checks: 19008
+Zones: 12
+
+Passing element checks: 19008
+Failing element checks: 0
+Overall governing scenario: W08
+Overall governing zone: Z33
+Overall governing element: 1577
+Maximum ASD unit shear: 107.327448 plf
+Applicable ASD allowable: 417.021300 plf
+Maximum utilization: 25.7367%
+Minimum capacity/demand ratio: 3.885505
+
+ZONE-BY-ZONE ENVELOPE
+Z11: 81.589711 plf | W07 | element 480 | capacity 417.021300 plf | utilization 19.565% | PASS
+Z12: 77.814723 plf | W07 | element 720 | capacity 417.021300 plf | utilization 18.660% | PASS
+Z13: 82.961831 plf | W09 | element 1512 | capacity 417.021300 plf | utilization 19.894% | PASS
+Z21: 93.487118 plf | W05 | element 18 | capacity 417.021300 plf | utilization 22.418% | PASS
+Z22: 23.552181 plf | W07 | element 932 | capacity 417.021300 plf | utilization 5.648% | PASS
+Z23: 78.364690 plf | W01 | element 1220 | capacity 417.021300 plf | utilization 18.791% | PASS
+Z31: 82.404395 plf | W05 | element 25 | capacity 417.021300 plf | utilization 19.760% | PASS
+Z32: 31.065922 plf | W01 | element 980 | capacity 417.021300 plf | utilization 7.450% | PASS
+Z33: 107.327448 plf | W08 | element 1577 | capacity 417.021300 plf | utilization 25.737% | PASS
+Z41: 83.111708 plf | W03 | element 527 | capacity 417.021300 plf | utilization 19.930% | PASS
+Z42: 84.027112 plf | W03 | element 863 | capacity 417.021300 plf | utilization 20.149% | PASS
+Z43: 78.885132 plf | W10 | element 1247 | capacity 417.021300 plf | utilization 18.916% | PASS
+
+SCENARIO GLOBAL MAXIMA
+W01: 106.512442 plf | zone Z33 | element 1577 | PASS
+W02: 99.098054 plf | zone Z33 | element 1577 | PASS
+W03: 84.027112 plf | zone Z42 | element 863 | PASS
+W04: 86.645317 plf | zone Z33 | element 1577 | PASS
+W05: 93.487118 plf | zone Z21 | element 18 | PASS
+W06: 87.060459 plf | zone Z21 | element 18 | PASS
+W07: 81.589711 plf | zone Z11 | element 480 | PASS
+W08: 107.327448 plf | zone Z33 | element 1577 | PASS
+W09: 82.961831 plf | zone Z13 | element 1512 | PASS
+W10: 87.249624 plf | zone Z33 | element 1577 | PASS
+W11: 63.147027 plf | zone Z42 | element 863 | PASS
+W12: 68.369903 plf | zone Z41 | element 95 | PASS
+
+Interpretation:
+This audit compares the 0.6W ASD finite-element unit-shear demands
+against the D22-36/4-2 ASD allowable shear capacity for each zone.
+It is a deck shear-capacity check only; it does not establish
+fastener, span, diaphragm detailing, or final design compliance.
+
+Detailed element report: C:\Users\kambar\ple-small-dataset\tasks\wind-diaphragm-shear\environment\filesystem\final_batch4__structural_task5_wind_diaphragm_shear__blind\project\analysis_work\L2_D22_ASD_06W_element_capacity_audit_20261210.csv
+Zone summary report: C:\Users\kambar\ple-small-dataset\tasks\wind-diaphragm-shear\environment\filesystem\final_batch4__structural_task5_wind_diaphragm_shear__blind\project\analysis_work\L2_D22_ASD_06W_zone_capacity_summary_20261210.csv

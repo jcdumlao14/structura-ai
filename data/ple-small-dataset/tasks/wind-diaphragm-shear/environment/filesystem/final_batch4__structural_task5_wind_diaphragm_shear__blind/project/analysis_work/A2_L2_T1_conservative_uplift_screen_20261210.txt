@@ -1,0 +1,58 @@
+A2 L2 T1 CONSERVATIVE PANEL UPLIFT SCREEN
+==============================================================================
+Vendor: KRS-CN Connection Vendor Data, Section 4.2-4.3.
+T1 ASD allowable per end assembly = 88.00 kip.
+One assembly is installed at each panel end; pair cost is $2,450 per panel.
+
+SCREENING METHOD
+- Use maximum absolute panel roof reaction from the L2 ASD envelope.
+- Independently reconcile each panel envelope to detailed allocated pier reactions.
+- Assume roof reaction acts at 28.00 ft above base.
+- M_OT = absolute roof reaction x 28 ft.
+- Uplift per end = M_OT / panel length.
+- No panel self-weight or other stabilizing gravity load is credited.
+- Compare calculated uplift at each end with 88 kip per assembly.
+
+IMPORTANT INTERPRETATION
+- This is a conservative no-self-weight screening calculation.
+- It is not a final net-uplift stability check.
+- Actual T1 need depends on panel self-weight, supported gravity loads,
+  load path, foundation conditions, and the governing stability combination.
+- Do not schedule T1 assemblies for every panel solely from this screen.
+- No self-weight credit makes the calculated uplift an upper-bound estimate
+  only if the assumed roof reaction, height, and load path are appropriate.
+
+INPUT VALIDATION
+- Geometry panels: 63.
+- Panel reaction envelopes: 63.
+- Detailed reaction records: 876.
+- Wind scenarios reconciled: 12.
+- All panel reaction envelopes match detailed allocations: PASS.
+
+RESULTS
+- Panels screened: 63.
+- Checks above 88 kip per end: 0.
+- Governing panel/scenario: S07 / W05.
+- Governing panel length: 12.000 ft.
+- Governing roof reaction: 4.874407 kip.
+- Governing conservative overturning moment: 136.483390 kip-ft.
+- Governing uplift per end: 11.373616 kip.
+- T1 allowable per end: 88.000 kip.
+- Governing utilization: 12.9246%.
+- Governing margin: 76.626384 kip.
+- Maximum calculated uplift per end: 11.373616 kip (S07 / W05).
+
+COST CONTEXT - NOT A FINAL PROCUREMENT QUANTITY
+- If all 63 panels received a T1 pair: $154,350.00.
+- Actual T1 pair count and cost cannot be established until net uplift
+  is checked with verified panel self-weight and supported gravity loads.
+
+LIMITATIONS
+- No panel self-weight is credited.
+- No supported roof/floor gravity load is credited.
+- No foundation or anchor group interaction is checked.
+- The reaction is an allocated diaphragm roof-level support reaction.
+- Confirm the 28-ft load height and the panel-level force/lever-arm model
+  against the structural details before treating this as a design check.
+
+STATUS: PASS - no panel exceeds 88 kip per end under the conservative screen.

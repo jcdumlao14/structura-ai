@@ -1,0 +1,5 @@
+[PASS] remote_completion_module_exists
+[NOT YET] completion_tool_in_agent_tools
+[NOT YET] completion_tool_registered_in_agent
+[PASS] completion_tool_dispatched_in_run_tool
+[PASS] remote_completion_imported_in_serve

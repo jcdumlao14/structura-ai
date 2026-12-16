@@ -1,0 +1,39 @@
+L2 ASD PL6x1/2 CHORD / COLLECTOR CAPACITY AUDIT
+=======================================================
+Load basis: 0.6W ASD
+Trial section: PL6x1/2, area 3.00 in2
+Allowable tension: 90.00 kip
+Allowable compression: 54.00 kip
+Scenarios: 12
+Bars per scenario: 260
+Force records checked: 3120
+Unique bar IDs: 260
+Failing bar-scenario records: 0
+
+GOVERNING TENSION
+Scenario: W04
+Bar: C-N1-023 (C-N1, CHORD)
+Demand: 1.045262 kip
+Allowable: 90.00 kip
+Utilization: 1.1614%
+
+GOVERNING COMPRESSION
+Scenario: W08
+Bar: C-N1-023 (C-N1, CHORD)
+Demand: 1.414785 kip
+Allowable: 54.00 kip
+Utilization: 2.6200%
+
+BAR-TYPE ENVELOPES
+CHORD: max tension=1.045262 kip at ('W04', 'C-N1-023', 'C-N1'); max compression=1.414785 kip at ('W08', 'C-N1-023', 'C-N1')
+COLLECTOR: max tension=0.821846 kip at ('W01', 'K-E2-001', 'K-E2'); max compression=1.061324 kip at ('W05', 'K-E2-001', 'K-E2')
+OPENING_COLLECTOR: max tension=0.841909 kip at ('W03', 'O-W-006', 'O-W'); max compression=1.272122 kip at ('W01', 'O-W-006', 'O-W')
+
+IMPORTANT LIMITATION:
+This capacity audit applies to the PL6x1/2 trial model whose bar stiffness
+was based on 3.00 in2 for every bar. It does not validate a smaller section
+or a changed section assignment. Any section-area change requires a new
+analysis and force/capacity audit.
+
+Detailed report: C:\Users\kambar\ple-small-dataset\tasks\wind-diaphragm-shear\environment\filesystem\final_batch4__structural_task5_wind_diaphragm_shear__blind\project\analysis_work\L2_ASD_PL6_bar_capacity_detail_20261210.csv
+Per-bar envelope: C:\Users\kambar\ple-small-dataset\tasks\wind-diaphragm-shear\environment\filesystem\final_batch4__structural_task5_wind_diaphragm_shear__blind\project\analysis_work\L2_ASD_PL6_bar_capacity_summary_20261210.csv

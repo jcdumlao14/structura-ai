@@ -1,0 +1,49 @@
+EOR SECTIONS 8.2 AND 8.3 — ASD AUDIT
+====================================
+Model: L2 D22-36/4-2 preliminary diaphragm trial
+Load basis: 0.6W ASD
+Scenarios: 12
+Mesh nodes per scenario: 1682
+Individual piers: 73
+
+EOR 8.2 — RELATIVE DIAPHRAGM DEFLECTION
+Total checks: 40368
+Passing: 40368
+Failing: 0
+Limit: 0.550000 in
+Governing scenario: W01
+Governing axis: Y
+Governing node: 872
+Weighted support mean: -0.005538806 in
+Signed relative displacement: -0.083363564 in
+Maximum absolute relative deflection: 0.083363564 in
+Utilization: 15.1570%
+Margin: 0.466636436 in
+
+EOR 8.3 — PIER DRIFT
+Total checks: 876
+Passing: 876
+Failing: 0
+Pier height: 28.000 ft
+Limit h/400: 0.840000 in
+Governing scenario: W01
+Governing pier: N108-L2
+Governing panel: N108
+Governing axis: Y
+Governing node: 904
+Signed displacement: -0.066179970 in
+Maximum absolute pier drift: 0.066179970 in
+Utilization: 7.8786%
+Margin: 0.773820030 in
+
+Method:
+Section 8.2 subtracts the stiffness-weighted mean displacement
+of piers resisting the corresponding axis from every mesh-node
+displacement in that axis.
+Section 8.3 uses each individual pier spring-node displacement
+relative to its fixed foundation, with nominal roof deck height
+of 28 ft. Parapet height is excluded.
+
+These are preliminary L2 model checks, not final certification.
+Detailed EOR 8.2 audit: C:\Users\kambar\ple-small-dataset\tasks\wind-diaphragm-shear\environment\filesystem\final_batch4__structural_task5_wind_diaphragm_shear__blind\project\analysis_work\EOR_8_2_L2_D22_ASD_relative_deflection_20261210.csv
+Detailed EOR 8.3 audit: C:\Users\kambar\ple-small-dataset\tasks\wind-diaphragm-shear\environment\filesystem\final_batch4__structural_task5_wind_diaphragm_shear__blind\project\analysis_work\EOR_8_3_L2_D22_ASD_pier_drift_20261210.csv

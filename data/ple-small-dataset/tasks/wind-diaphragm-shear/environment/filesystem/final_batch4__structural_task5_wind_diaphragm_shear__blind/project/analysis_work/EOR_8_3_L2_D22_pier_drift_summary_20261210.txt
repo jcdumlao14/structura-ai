@@ -1,0 +1,31 @@
+EOR SECTION 8.3 — PIER DRIFT AUDIT
+=================================
+Model: L2 D22-36/4-2 preliminary diaphragm trial
+Scenarios: 12
+Individual piers: 73
+Total checks: 876
+Pier height h: 28.000 ft
+Pier height: 336.000 in
+Allowable drift h/400: 0.840000 in
+
+Passing checks: 876
+Failing checks: 0
+Governing scenario: W01
+Governing pier: N108-L2
+Governing panel: N108
+Governing line: N1
+Governing axis: Y
+Governing node: 904
+Signed displacement: -0.110299950 in
+Maximum absolute drift: 0.110299950 in
+Drift utilization: 13.1309%
+Remaining margin: 0.729700050 in
+
+Interpretation:
+The spring-node displacement is used as the pier-top lateral displacement
+relative to the fixed foundation, consistent with the cantilever-pier model
+in EOR Section 5.5 and spring representation in Section 9.4.
+The parapet above the roof deck is excluded from pier height and stiffness.
+
+This is a preliminary L2 D22 model check, not final design certification.
+Detailed audit: C:\Users\kambar\ple-small-dataset\tasks\wind-diaphragm-shear\environment\filesystem\final_batch4__structural_task5_wind_diaphragm_shear__blind\project\analysis_work\EOR_8_3_L2_D22_pier_drift_audit_20261210.csv

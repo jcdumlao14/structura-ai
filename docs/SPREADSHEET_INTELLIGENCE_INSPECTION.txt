@@ -1,0 +1,1444 @@
+
+========================================================================================
+SPREADSHEET LIBRARY AVAILABILITY
+========================================================================================
+openpyxl: NOT INSTALLED
+pandas: NOT INSTALLED
+xlsxwriter: NOT INSTALLED
+xlrd: NOT INSTALLED
+
+========================================================================================
+PROJECT DEPENDENCIES
+========================================================================================
+
+--- requirements.txt ---
+openai==3.26.1
+websockets==15.0.1
+pypdf==6.4.1
+
+
+--- pyproject.toml ---
+[NOT FOUND]
+
+--- submission.yaml ---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: structura-ai
+model_api: google-cloud/gpt-oss-120b
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+# gpt-oss 120B's context window is 131,072 tokens: compact the prompt at 90,000, which leaves room for the default
+# 32,000-token reply (raise it for a model with a larger window)
+env:
+  COMPACT_AT_TOKENS: "90000"
+
+
+========================================================================================
+EXISTING SPREADSHEET-RELATED TEST FILES
+========================================================================================
+tests/test_project_inspector.py
+tests/test_project_inspector_prompt.py
+
+========================================================================================
+EXISTING SOURCE MODULES
+========================================================================================
+
+========================================================================================
+FILE: src/structura/project_inspector.py
+========================================================================================
+   1: """Read-only engineering project inventory in the evaluator container."""
+   2: 
+   3: from __future__ import annotations
+   4: 
+   5: import json
+   6: import shlex
+   7: from typing import Any
+   8: 
+   9: TOOL_NAME = "inspect_project"
+  10: 
+  11: EXCLUDED_DIRS = {
+  12:     ".git", ".hg", ".svn", "__pycache__", ".pytest_cache",
+  13:     ".mypy_cache", ".ruff_cache", ".venv", "venv",
+  14:     "node_modules", ".next", ".tox",
+  15: }
+  16: 
+  17: CATEGORIES = {
+  18:     ".pdf": "pdf",
+  19:     ".doc": "document", ".docx": "document",
+  20:     ".odt": "document", ".rtf": "document",
+  21:     ".xls": "spreadsheet", ".xlsx": "spreadsheet",
+  22:     ".xlsm": "spreadsheet", ".ods": "spreadsheet",
+  23:     ".csv": "tabular_data", ".tsv": "tabular_data",
+  24:     ".txt": "text", ".md": "text", ".rst": "text",
+  25:     ".json": "data", ".yaml": "data", ".yml": "data",
+  26:     ".xml": "data",
+  27:     ".png": "image", ".jpg": "image", ".jpeg": "image",
+  28:     ".tif": "image", ".tiff": "image", ".bmp": "image",
+  29:     ".webp": "image", ".gif": "image",
+  30:     ".dwg": "cad", ".dxf": "cad", ".dgn": "cad",
+  31:     ".ifc": "bim", ".rvt": "bim", ".rfa": "bim",
+  32:     ".step": "cad", ".stp": "cad", ".iges": "cad",
+  33:     ".igs": "cad", ".stl": "cad", ".obj": "cad",
+  34:     ".py": "source_code", ".ipynb": "notebook",
+  35:     ".js": "source_code", ".ts": "source_code",
+  36:     ".cpp": "source_code", ".c": "source_code",
+  37:     ".h": "source_code", ".java": "source_code",
+  38:     ".m": "source_code", ".mat": "engineering_data",
+  39:     ".inp": "engineering_data", ".sdb": "engineering_data",
+  40:     ".dat": "engineering_data",
+  41: }
+  42: 
+  43: 
+  44: def build_project_inspector_tool() -> dict[str, Any]:
+  45:     return {
+  46:         "type": "function",
+  47:         "function": {
+  48:             "name": TOOL_NAME,
+  49:             "description": (
+  50:                 "Perform a bounded, read-only inventory of the current "
+  51:                 "engineering task folder. Report relative file paths, sizes, "
+  52:                 "extensions, categories, directories, and warnings. "
+  53:                 "Do not read or modify file contents."
+  54:             ),
+  55:             "parameters": {
+  56:                 "type": "object",
+  57:                 "properties": {
+  58:                     "max_files": {
+  59:                         "type": "integer",
+  60:                         "description": "Maximum files to report (1 to 1000).",
+  61:                     },
+  62:                     "max_depth": {
+  63:                         "type": "integer",
+  64:                         "description": "Maximum directory depth (0 to 20).",
+  65:                     },
+  66:                 },
+  67:                 "required": [],
+  68:             },
+  69:         },
+  70:     }
+  71: 
+  72: 
+  73: def validate_limit(value: Any, name: str, minimum: int, maximum: int):
+  74:     if isinstance(value, bool) or not isinstance(value, int):
+  75:         raise ValueError(f"{name} must be an integer.")
+  76:     if not minimum <= value <= maximum:
+  77:         raise ValueError(
+  78:             f"{name} must be between {minimum} and {maximum}."
+  79:         )
+  80:     return value
+  81: 
+  82: 
+  83: async def inspect_project_inventory(
+  84:     session: Any,
+  85:     max_files: int = 500,
+  86:     max_depth: int = 8,
+  87: ) -> dict[str, Any]:
+  88: 
+  89:     max_files = validate_limit(max_files, "max_files", 1, 1000)
+  90:     max_depth = validate_limit(max_depth, "max_depth", 0, 20)
+  91: 
+  92:     root = getattr(session, "workdir", None)
+  93: 
+  94:     if not isinstance(root, str) or not root.startswith("/"):
+  95:         raise ValueError("Invalid evaluator work directory.")
+  96: 
+  97:     # This script executes inside the evaluator's Linux container.
+  98:     remote_script = r"""
+  99: import os
+ 100: import stat
+ 101: import json
+ 102: 
+ 103: ROOT = ROOT_VALUE
+ 104: MAX_FILES = MAX_FILES_VALUE
+ 105: MAX_DEPTH = MAX_DEPTH_VALUE
+ 106: EXCLUDED = EXCLUDED_VALUE
+ 107: CATEGORIES = CATEGORIES_VALUE
+ 108: 
+ 109: result = {
+ 110:     "success": True,
+ 111:     "root": ROOT,
+ 112:     "files": [],
+ 113:     "directories_scanned": 0,
+ 114:     "files_scanned": 0,
+ 115:     "categories": {},
+ 116:     "warnings": [],
+ 117:     "truncated": False,
+ 118: }
+ 119: 
+ 120: if not os.path.isdir(ROOT):
+ 121:     print(json.dumps({
+ 122:         "success": False,
+ 123:         "error": "Task directory does not exist.",
+ 124:         "root": ROOT,
+ 125:     }))
+ 126:     raise SystemExit(2)
+ 127: 
+ 128: def on_error(error):
+ 129:     result["warnings"].append("Directory inspection error: " + str(error))
+ 130: 
+ 131: stop = False
+ 132: 
+ 133: for current, dirs, filenames in os.walk(
+ 134:     ROOT,
+ 135:     topdown=True,
+ 136:     followlinks=False,
+ 137:     onerror=on_error,
+ 138: ):
+ 139:     relative_dir = os.path.relpath(current, ROOT)
+ 140:     depth = 0 if relative_dir == "." else relative_dir.count(os.sep) + 1
+ 141: 
+ 142:     result["directories_scanned"] += 1
+ 143: 
+ 144:     dirs[:] = sorted(
+ 145:         name for name in dirs
+ 146:         if name not in EXCLUDED
+ 147:         and not os.path.islink(os.path.join(current, name))
+ 148:     )
+ 149: 
+ 150:     if depth >= MAX_DEPTH:
+ 151:         if dirs:
+ 152:             result["warnings"].append(
+ 153:                 "Depth limit reached at " + relative_dir
+ 154:             )
+ 155:         dirs[:] = []
+ 156: 
+ 157:     for name in sorted(filenames):
+ 158:         path = os.path.join(current, name)
+ 159: 
+ 160:         try:
+ 161:             info = os.stat(path, follow_symlinks=False)
+ 162: 
+ 163:             if not stat.S_ISREG(info.st_mode):
+ 164:                 continue
+ 165: 
+ 166:             relative_path = os.path.relpath(path, ROOT)
+ 167:             extension = os.path.splitext(name)[1].lower()
+ 168:             category = CATEGORIES.get(extension, "other")
+ 169: 
+ 170:             result["files"].append({
+ 171:                 "path": relative_path,
+ 172:                 "name": name,
+ 173:                 "extension": extension or None,
+ 174:                 "category": category,
+ 175:                 "size_bytes": info.st_size,
+ 176:             })
+ 177: 
+ 178:             result["files_scanned"] += 1
+ 179:             result["categories"][category] = (
+ 180:                 result["categories"].get(category, 0) + 1
+ 181:             )
+ 182: 
+ 183:             if len(result["files"]) >= MAX_FILES:
+ 184:                 result["truncated"] = True
+ 185:                 result["warnings"].append(
+ 186:                     "File-count limit reached."
+ 187:                 )
+ 188:                 stop = True
+ 189:                 break
+ 190: 
+ 191:         except OSError as error:
+ 192:             result["warnings"].append(
+ 193:                 "Could not inspect " + name + ": " + str(error)
+ 194:             )
+ 195: 
+ 196:     if stop:
+ 197:         break
+ 198: 
+ 199: result["files"].sort(key=lambda item: item["path"].lower())
+ 200: 
+ 201: print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+ 202: """
+ 203: 
+ 204:     replacements = {
+ 205:         "ROOT_VALUE": json.dumps(root),
+ 206:         "MAX_FILES_VALUE": str(max_files),
+ 207:         "MAX_DEPTH_VALUE": str(max_depth),
+ 208:         "EXCLUDED_VALUE": repr(sorted([
+ 209:             ".git", ".hg", ".svn", "__pycache__", ".pytest_cache",
+ 210:             ".mypy_cache", ".ruff_cache", ".venv", "venv",
+ 211:             "node_modules", ".next", ".tox",
+ 212:         ])),
+ 213:         "CATEGORIES_VALUE": repr({
+ 214:             ".pdf": "pdf",
+ 215:             ".doc": "document", ".docx": "document",
+ 216:             ".odt": "document", ".rtf": "document",
+ 217:             ".xls": "spreadsheet", ".xlsx": "spreadsheet",
+ 218:             ".xlsm": "spreadsheet", ".ods": "spreadsheet",
+ 219:             ".csv": "tabular_data", ".tsv": "tabular_data",
+ 220:             ".txt": "text", ".md": "text", ".rst": "text",
+ 221:             ".json": "data", ".yaml": "data", ".yml": "data",
+ 222:             ".xml": "data",
+ 223:             ".png": "image", ".jpg": "image", ".jpeg": "image",
+ 224:             ".tif": "image", ".tiff": "image", ".bmp": "image",
+ 225:             ".webp": "image", ".gif": "image",
+ 226:             ".dwg": "cad", ".dxf": "cad", ".dgn": "cad",
+ 227:             ".ifc": "bim", ".rvt": "bim", ".rfa": "bim",
+ 228:             ".step": "cad", ".stp": "cad", ".iges": "cad",
+ 229:             ".igs": "cad", ".stl": "cad", ".obj": "cad",
+ 230:             ".py": "source_code", ".ipynb": "notebook",
+ 231:             ".js": "source_code", ".ts": "source_code",
+ 232:             ".cpp": "source_code", ".c": "source_code",
+ 233:             ".h": "source_code", ".java": "source_code",
+ 234:         }),
+ 235:     }
+ 236: 
+ 237:     for key, value in replacements.items():
+ 238:         remote_script = remote_script.replace(key, value)
+ 239: 
+ 240:     command = "python3 -c " + shlex.quote(remote_script)
+ 241: 
+ 242:     response = await session.exec(command, timeout_sec=30)
+ 243: 
+ 244:     if response.get("timed_out"):
+ 245:         raise RuntimeError("Project inventory timed out.")
+ 246: 
+ 247:     if response.get("truncated"):
+ 248:         raise RuntimeError("Evaluator truncated inventory output.")
+ 249: 
+ 250:     if response.get("exit_code") != 0:
+ 251:         raise RuntimeError(
+ 252:             "Inventory command failed: "
+ 253:             + str(response.get("output", "No output"))
+ 254:         )
+ 255: 
+ 256:     output = response.get("output", "")
+ 257: 
+ 258:     if not isinstance(output, str) or not output.strip():
+ 259:         raise RuntimeError("Empty inventory response.")
+ 260: 
+ 261:     try:
+ 262:         inventory = json.loads(output)
+ 263:     except json.JSONDecodeError as exc:
+ 264:         raise RuntimeError("Invalid inventory JSON.") from exc
+ 265: 
+ 266:     if not isinstance(inventory, dict) or not inventory.get("success"):
+ 267:         raise RuntimeError(
+ 268:             str(inventory.get("error", "Inventory failed."))
+ 269:         )
+ 270: 
+ 271:     return inventory
+
+========================================================================================
+FILE: src/structura/document_intelligence.py
+========================================================================================
+   1: """Bounded, read-only PDF text extraction for evaluator project files."""
+   2: 
+   3: import base64
+   4: import binascii
+   5: import posixpath
+   6: from io import BytesIO
+   7: from typing import Any
+   8: 
+   9: from pypdf import PdfReader
+  10: 
+  11: 
+  12: import taskbridge
+  13: TOOL_NAME = "extract_pdf_text"
+  14: MAX_FILE_BYTES = 10 * 1024 * 1024
+  15: MAX_PAGES = 20
+  16: MAX_CHARS = 30000
+  17: 
+  18: 
+  19: def build_pdf_extraction_tool() -> dict[str, Any]:
+  20:     """Builds the OpenAI function definition for PDF extraction."""
+  21:     return {
+  22:         "type": "function",
+  23:         "function": {
+  24:             "name": TOOL_NAME,
+  25:             "description": (
+  26:                 "Extract text from a PDF in the task project. "
+  27:                 "Returns bounded page-level text with original page numbers. "
+  28:                 "Use this for relevant engineering reports, specifications, "
+  29:                 "calculations, and other PDF documents. Scanned PDFs without "
+  30:                 "embedded text are reported as requiring OCR."
+  31:             ),
+  32:             "parameters": {
+  33:                 "type": "object",
+  34:                 "properties": {
+  35:                     "path": {
+  36:                         "type": "string",
+  37:                         "description": "Relative PDF path inside the task project.",
+  38:                     },
+  39:                     "start_page": {
+  40:                         "type": "integer",
+  41:                         "minimum": 1,
+  42:                         "default": 1,
+  43:                     },
+  44:                     "max_pages": {
+  45:                         "type": "integer",
+  46:                         "minimum": 1,
+  47:                         "maximum": MAX_PAGES,
+  48:                         "default": 5,
+  49:                     },
+  50:                     "max_chars": {
+  51:                         "type": "integer",
+  52:                         "minimum": 1000,
+  53:                         "maximum": MAX_CHARS,
+  54:                         "default": 12000,
+  55:                     },
+  56:                 },
+  57:                 "required": ["path"],
+  58:                 "additionalProperties": False,
+  59:             },
+  60:         },
+  61:     }
+  62: 
+  63: 
+  64: def validate_pdf_path(workdir: str, path: str) -> str:
+  65:     """Resolves a relative PDF path within the evaluator work directory."""
+  66:     if not isinstance(workdir, str) or not workdir.startswith("/"):
+  67:         raise ValueError("The evaluator work directory must be absolute.")
+  68: 
+  69:     if not isinstance(path, str) or not path.strip():
+  70:         raise ValueError("A non-empty relative PDF path is required.")
+  71: 
+  72:     if "\0" in path or "\\" in path:
+  73:         raise ValueError("Invalid characters in PDF path.")
+  74: 
+  75:     if path.startswith("/"):
+  76:         raise ValueError("Absolute PDF paths are not permitted.")
+  77: 
+  78:     parts = path.split("/")
+  79:     if any(part in ("..", "~") for part in parts):
+  80:         raise ValueError("PDF path traversal is not permitted.")
+  81: 
+  82:     root = posixpath.normpath(workdir)
+  83:     target = posixpath.normpath(posixpath.join(root, path))
+  84: 
+  85:     try:
+  86:         if posixpath.commonpath((root, target)) != root:
+  87:             raise ValueError("PDF path must remain inside the task directory.")
+  88:     except ValueError:
+  89:         raise ValueError("PDF path must remain inside the task directory.")
+  90: 
+  91:     if target == root:
+  92:         raise ValueError("A PDF file path, not a directory, is required.")
+  93: 
+  94:     if not target.lower().endswith(".pdf"):
+  95:         raise ValueError("The requested file must have a .pdf extension.")
+  96: 
+  97:     return target
+  98: 
+  99: 
+ 100: def _validate_integer(name: str, value: Any, minimum: int, maximum: int) -> int:
+ 101:     if isinstance(value, bool) or not isinstance(value, int):
+ 102:         raise ValueError(f"{name} must be an integer.")
+ 103: 
+ 104:     if not minimum <= value <= maximum:
+ 105:         raise ValueError(
+ 106:             f"{name} must be between {minimum} and {maximum}."
+ 107:         )
+ 108: 
+ 109:     return value
+ 110: 
+ 111: 
+ 112: async def extract_pdf_text(
+ 113:     session: Any,
+ 114:     workdir: str,
+ 115:     path: str,
+ 116:     start_page: int = 1,
+ 117:     max_pages: int = 5,
+ 118:     max_chars: int = 12000,
+ 119: ) -> dict[str, Any]:
+ 120:     """Reads and extracts bounded PDF text from the remote evaluator."""
+ 121:     start_page = _validate_integer("start_page", start_page, 1, 100000)
+ 122:     max_pages = _validate_integer("max_pages", max_pages, 1, MAX_PAGES)
+ 123:     max_chars = _validate_integer("max_chars", max_chars, 1000, MAX_CHARS)
+ 124: 
+ 125:     target = validate_pdf_path(workdir, path)
+ 126: 
+ 127:     try:
+ 128:         result = await session.read_result(target)
+ 129:     except taskbridge.Cancelled:
+ 130:         # Evaluator cancellation must propagate to the agent runtime.
+ 131:         raise
+ 132:     except Exception as exc:
+ 133:         return {
+ 134:             "success": False,
+ 135:             "status": "read_error",
+ 136:             "source_file": path,
+ 137:             "message": f"Remote file read failed: {type(exc).__name__}: {exc}",
+ 138:         }
+ 139: 
+ 140:     if not isinstance(result, dict):
+ 141:         return {
+ 142:             "success": False,
+ 143:             "status": "invalid_read_response",
+ 144:             "source_file": path,
+ 145:             "message": "The remote file reader returned an invalid response.",
+ 146:         }
+ 147: 
+ 148:     if not result.get("ok"):
+ 149:         return {
+ 150:             "success": False,
+ 151:             "status": "read_error",
+ 152:             "source_file": path,
+ 153:             "message": str(result.get("error", "Remote file read failed.")),
+ 154:         }
+ 155: 
+ 156:     if result.get("truncated"):
+ 157:         return {
+ 158:             "success": False,
+ 159:             "status": "file_too_large",
+ 160:             "source_file": path,
+ 161:             "size_bytes": result.get("size"),
+ 162:             "read_limit_bytes": MAX_FILE_BYTES,
+ 163:             "message": (
+ 164:                 "The PDF exceeds the task bridge's 10 MB single-read limit. "
+ 165:                 "No partial document extraction was attempted."
+ 166:             ),
+ 167:         }
+ 168: 
+ 169:     encoded = result.get("content_b64")
+ 170:     if not isinstance(encoded, str):
+ 171:         return {
+ 172:             "success": False,
+ 173:             "status": "invalid_read_response",
+ 174:             "source_file": path,
+ 175:             "message": "The remote file reader did not return file content.",
+ 176:         }
+ 177: 
+ 178:     try:
+ 179:         data = base64.b64decode(encoded, validate=True)
+ 180:     except (ValueError, binascii.Error):
+ 181:         return {
+ 182:             "success": False,
+ 183:             "status": "invalid_file_data",
+ 184:             "source_file": path,
+ 185:             "message": "The remote file content was not valid base64.",
+ 186:         }
+ 187: 
+ 188:     if len(data) > MAX_FILE_BYTES:
+ 189:         return {
+ 190:             "success": False,
+ 191:             "status": "file_too_large",
+ 192:             "source_file": path,
+ 193:             "size_bytes": len(data),
+ 194:             "read_limit_bytes": MAX_FILE_BYTES,
+ 195:             "message": "The PDF exceeds the configured single-read limit.",
+ 196:         }
+ 197: 
+ 198:     if not data:
+ 199:         return {
+ 200:             "success": False,
+ 201:             "status": "empty_file",
+ 202:             "source_file": path,
+ 203:             "message": "The PDF file is empty.",
+ 204:         }
+ 205: 
+ 206:     try:
+ 207:         reader = PdfReader(BytesIO(data), strict=False)
+ 208:     except Exception as exc:
+ 209:         return {
+ 210:             "success": False,
+ 211:             "status": "invalid_pdf",
+ 212:             "source_file": path,
+ 213:             "message": f"PDF parsing failed: {type(exc).__name__}: {exc}",
+ 214:         }
+ 215: 
+ 216:     if reader.is_encrypted:
+ 217:         return {
+ 218:             "success": False,
+ 219:             "status": "encrypted_pdf",
+ 220:             "source_file": path,
+ 221:             "message": "The PDF is encrypted. No password was supplied.",
+ 222:         }
+ 223: 
+ 224:     try:
+ 225:         total_pages = len(reader.pages)
+ 226:     except Exception as exc:
+ 227:         return {
+ 228:             "success": False,
+ 229:             "status": "invalid_pdf",
+ 230:             "source_file": path,
+ 231:             "message": f"Could not inspect PDF pages: {type(exc).__name__}: {exc}",
+ 232:         }
+ 233: 
+ 234:     if total_pages == 0:
+ 235:         return {
+ 236:             "success": False,
+ 237:             "status": "no_pages",
+ 238:             "source_file": path,
+ 239:             "total_pages": 0,
+ 240:             "message": "The PDF contains no pages.",
+ 241:         }
+ 242: 
+ 243:     if start_page > total_pages:
+ 244:         return {
+ 245:             "success": False,
+ 246:             "status": "page_out_of_range",
+ 247:             "source_file": path,
+ 248:             "total_pages": total_pages,
+ 249:             "requested_start_page": start_page,
+ 250:             "message": "The requested starting page exceeds the PDF page count.",
+ 251:         }
+ 252: 
+ 253:     end_page = min(total_pages, start_page + max_pages - 1)
+ 254:     pages = []
+ 255:     empty_pages = []
+ 256:     page_errors = []
+ 257:     chars_used = 0
+ 258:     truncated = False
+ 259: 
+ 260:     for page_number in range(start_page, end_page + 1):
+ 261:         if chars_used >= max_chars:
+ 262:             truncated = True
+ 263:             break
+ 264: 
+ 265:         try:
+ 266:             text = reader.pages[page_number - 1].extract_text() or ""
+ 267:         except Exception as exc:
+ 268:             page_errors.append({
+ 269:                 "page": page_number,
+ 270:                 "error": f"{type(exc).__name__}: {exc}",
+ 271:             })
+ 272:             continue
+ 273: 
+ 274:         text = text.strip()
+ 275: 
+ 276:         if not text:
+ 277:             empty_pages.append(page_number)
+ 278:             continue
+ 279: 
+ 280:         remaining = max_chars - chars_used
+ 281:         if len(text) > remaining:
+ 282:             text = text[:remaining]
+ 283:             truncated = True
+ 284: 
+ 285:         pages.append({
+ 286:             "page": page_number,
+ 287:             "text": text,
+ 288:         })
+ 289:         chars_used += len(text)
+ 290: 
+ 291:         if truncated:
+ 292:             break
+ 293: 
+ 294:     if pages:
+ 295:         status = "partial" if truncated or page_errors else "success"
+ 296:         success = True
+ 297:     elif page_errors:
+ 298:         status = "extraction_error"
+ 299:         success = False
+ 300:     else:
+ 301:         status = "no_extractable_text"
+ 302:         success = False
+ 303: 
+ 304:     return {
+ 305:         "success": success,
+ 306:         "status": status,
+ 307:         "source_file": path,
+ 308:         "total_pages": total_pages,
+ 309:         "requested_start_page": start_page,
+ 310:         "requested_end_page": end_page,
+ 311:         "extracted_pages": [item["page"] for item in pages],
+ 312:         "pages": pages,
+ 313:         "empty_text_pages": empty_pages,
+ 314:         "page_errors": page_errors,
+ 315:         "characters_extracted": chars_used,
+ 316:         "truncated": truncated,
+ 317:         "possible_scanned_document": not pages and not page_errors,
+ 318:         "message": (
+ 319:             "No embedded text was extracted. The PDF may contain scanned "
+ 320:             "images and require OCR, or may contain blank pages."
+ 321:             if not pages and not page_errors
+ 322:             else "PDF extraction completed with page-level source references."
+ 323:         ),
+ 324:     }
+
+========================================================================================
+FILE: src/structura/agent_tools.py
+========================================================================================
+   1: 
+   2: """Tool integration layer for STRUCTURA AI.
+   3: 
+   4: Provides deterministic engineering tools to the existing Google agent.
+   5: The module does not execute shell commands or access the task filesystem.
+   6: """
+   7: 
+   8: from __future__ import annotations
+   9: 
+  10: import json
+  11: from dataclasses import asdict
+  12: from typing import Any
+  13: 
+  14: from structura.evidence import EvidenceLedger, EvidenceRecord
+  15: from structura.unit_guard import UnitGuard
+  16: from structura.verifier import EngineeringVerifier
+  17: from structura.recovery import RecoveryController
+  18: from structura.planner import TaskPlanner
+  19: 
+  20: 
+  21: def _tool(
+  22:     name: str,
+  23:     tool_description: str,
+  24:     required: list[str],
+  25:     **properties: Any,
+  26: ) -> dict[str, Any]:
+  27:     """Build an OpenAI-compatible function tool definition."""
+  28:     return {
+  29:         "type": "function",
+  30:         "function": {
+  31:             "name": name,
+  32:             "description": tool_description,
+  33:             "parameters": {
+  34:                 "type": "object",
+  35:                 "properties": properties,
+  36:                 "required": required,
+  37:             },
+  38:         },
+  39:     }
+  40: 
+  41: 
+  42: def _json_result(data: Any) -> str:
+  43:     """Serialize a tool result without permitting NaN or Infinity."""
+  44:     return json.dumps(data, ensure_ascii=False, allow_nan=False, default=str)
+  45: 
+  46: 
+  47: def build_structura_tools() -> list[dict[str, Any]]:
+  48:     """Return the STRUCTURA tools in OpenAI function-tool format."""
+  49: 
+  50:     return [
+  51:         _tool(
+  52:             "record_evidence",
+  53:             (
+  54:                 "Record traceable engineering evidence from a task file. "
+  55:                 "Include the source file, location such as page or sheet, "
+  56:                 "claim, and optional value and unit. Do not invent sources."
+  57:             ),
+  58:             ["evidence_id", "source_file", "location", "claim"],
+  59:             evidence_id={"type": "string"},
+  60:             source_file={"type": "string"},
+  61:             location={"type": "string"},
+  62:             claim={"type": "string"},
+  63:             value={},
+  64:             unit={"type": "string"},
+  65:             calculation_method={"type": "string"},
+  66:             metadata={"type": "object"},
+  67:         ),
+  68:         _tool(
+  69:             "convert_units",
+  70:             (
+  71:                 "Convert a numerical quantity between supported engineering "
+  72:                 "units. Rejects incompatible dimensions and invalid values."
+  73:             ),
+  74:             ["value", "source_unit", "target_unit"],
+  75:             value={"type": "number"},
+  76:             source_unit={"type": "string"},
+  77:             target_unit={"type": "string"},
+  78:         ),
+  79:         _tool(
+  80:             "verify_numeric",
+  81:             (
+  82:                 "Independently compare an expected engineering value with an "
+  83:                 "actual value. Supports unit conversion and absolute plus "
+  84:                 "relative tolerances. Numerical consistency is not proof of "
+  85:                 "engineering-code compliance or design safety."
+  86:             ),
+  87:             ["expected", "actual", "unit"],
+  88:             expected={"type": "number"},
+  89:             actual={"type": "number"},
+  90:             unit={"type": "string"},
+  91:             actual_unit={"type": "string"},
+  92:             absolute_tolerance={"type": "number"},
+  93:             relative_tolerance={"type": "number"},
+  94:             check_id={"type": "string"},
+  95:             evidence_id={"type": "string"},
+  96:         ),
+  97:         _tool(
+  98:             "structura_status",
+  99:             (
+ 100:                 "Summarize the current task's evidence records, numerical "
+ 101:                 "verification results, recovery history, and task plan."
+ 102:             ),
+ 103:             [],
+ 104:         ),
+ 105:         _tool(
+ 106:             "initialize_task_plan",
+ 107:             "Initialize the current engineering task plan. Only one plan is allowed per toolbox.",
+ 108:             ["task_id", "title"],
+ 109:             task_id={"type": "string"},
+ 110:             title={"type": "string"},
+ 111:         ),
+ 112:         _tool(
+ 113:             "add_task_step",
+ 114:             (
+ 115:                 "Add a planning step with its required inputs, expected "
+ 116:                 "deliverables, and dependency step IDs. Dependencies may "
+ 117:                 "refer to steps added later."
+ 118:             ),
+ 119:             ["step_id", "description"],
+ 120:             step_id={"type": "string"},
+ 121:             description={"type": "string"},
+ 122:             required_inputs={
+ 123:                 "type": "array",
+ 124:                 "items": {"type": "string"},
+ 125:             },
+ 126:             expected_deliverables={
+ 127:                 "type": "array",
+ 128:                 "items": {"type": "string"},
+ 129:             },
+ 130:             dependencies={
+ 131:                 "type": "array",
+ 132:                 "items": {"type": "string"},
+ 133:             },
+ 134:         ),
+ 135:         _tool(
+ 136:             "get_task_plan",
+ 137:             "Inspect the current task plan, step states, validation issues, and ready steps.",
+ 138:             [],
+ 139:         ),
+ 140:         _tool(
+ 141:             "start_task_step",
+ 142:             "Start a pending step only when its dependencies are completed and the plan is valid.",
+ 143:             ["step_id"],
+ 144:             step_id={"type": "string"},
+ 145:         ),
+ 146:         _tool(
+ 147:             "complete_task_step",
+ 148:             "Mark an in-progress planning step completed and optionally record notes.",
+ 149:             ["step_id"],
+ 150:             step_id={"type": "string"},
+ 151:             notes={"type": "string"},
+ 152:         ),
+ 153:         _tool(
+ 154:             "block_task_step",
+ 155:             "Mark a pending or in-progress step as blocked and record the reason.",
+ 156:             ["step_id", "reason"],
+ 157:             step_id={"type": "string"},
+ 158:             reason={"type": "string"},
+ 159:         ),
+ 160:         _tool(
+ 161:             "require_task_step_review",
+ 162:             "Escalate a pending or in-progress step for human review with a reason.",
+ 163:             ["step_id", "reason"],
+ 164:             step_id={"type": "string"},
+ 165:             reason={"type": "string"},
+ 166:         ),
+ 167:         _tool(
+ 168:             "reset_task_step",
+ 169:             "Reset a blocked or review-required step to pending with a recorded reason.",
+ 170:             ["step_id", "reason"],
+ 171:             step_id={"type": "string"},
+ 172:             reason={"type": "string"},
+ 173:         ),
+ 174:     ]
+ 175: 
+ 176: 
+ 177: class StructuraToolbox:
+ 178:     """Task-scoped handlers for STRUCTURA's deterministic tools."""
+ 179: 
+ 180:     def __init__(
+ 181:         self,
+ 182:         ledger: EvidenceLedger | None = None,
+ 183:         unit_guard: UnitGuard | None = None,
+ 184:         verifier: EngineeringVerifier | None = None,
+ 185:         recovery: RecoveryController | None = None,
+ 186:         planner: TaskPlanner | None = None,
+ 187:     ) -> None:
+ 188:         self.ledger = ledger if ledger is not None else EvidenceLedger()
+ 189:         self.unit_guard = unit_guard if unit_guard is not None else UnitGuard()
+ 190:         self.verifier = (
+ 191:             verifier if verifier is not None
+ 192:             else EngineeringVerifier(self.ledger)
+ 193:         )
+ 194:         self.recovery = (
+ 195:             recovery if recovery is not None
+ 196:             else RecoveryController()
+ 197:         )
+ 198:         self.planner = planner
+ 199: 
+ 200:     def _require_planner(self) -> TaskPlanner:
+ 201:         """Return the initialized task planner."""
+ 202:         if self.planner is None:
+ 203:             raise ValueError(
+ 204:                 "No task plan has been initialized. "
+ 205:                 "Call initialize_task_plan first."
+ 206:             )
+ 207:         return self.planner
+ 208: 
+ 209:     def _planner_status(self) -> dict[str, Any]:
+ 210:         """Build a safe planner status, including incomplete-plan diagnostics."""
+ 211:         if self.planner is None:
+ 212:             return {
+ 213:                 "initialized": False,
+ 214:                 "valid": False,
+ 215:                 "message": "No task plan has been initialized.",
+ 216:             }
+ 217: 
+ 218:         issues = self.planner.validate()
+ 219:         return {
+ 220:             "initialized": True,
+ 221:             "valid": not issues,
+ 222:             "task_id": self.planner.task_id,
+ 223:             "title": self.planner.title,
+ 224:             "total_steps": len(self.planner.steps),
+ 225:             "validation_issues": [str(issue) for issue in issues],
+ 226:             "steps": {
+ 227:                 step_id: asdict(step)
+ 228:                 for step_id, step in self.planner.steps.items()
+ 229:             },
+ 230:         }
+ 231: 
+ 232:     def initialize_task_plan(self, task_id: str, title: str) -> str:
+ 233:         """Initialize one plan for the current task."""
+ 234:         if self.planner is not None:
+ 235:             raise ValueError(
+ 236:                 "A task plan already exists. It cannot be replaced."
+ 237:             )
+ 238: 
+ 239:         self.planner = TaskPlanner(task_id=task_id, title=title)
+ 240:         return _json_result({
+ 241:             "success": True,
+ 242:             "plan": self._planner_status(),
+ 243:         })
+ 244: 
+ 245:     def add_task_step(
+ 246:         self,
+ 247:         step_id: str,
+ 248:         description: str,
+ 249:         required_inputs: list[str] | None = None,
+ 250:         expected_deliverables: list[str] | None = None,
+ 251:         dependencies: list[str] | None = None,
+ 252:     ) -> str:
+ 253:         """Add a step without requiring future dependencies to exist yet."""
+ 254:         planner = self._require_planner()
+ 255:         step = planner.add_step(
+ 256:             step_id=step_id,
+ 257:             description=description,
+ 258:             required_inputs=required_inputs or (),
+ 259:             expected_deliverables=expected_deliverables or (),
+ 260:             dependencies=dependencies or (),
+ 261:         )
+ 262:         issues = planner.validate()
+ 263: 
+ 264:         return _json_result({
+ 265:             "success": True,
+ 266:             "step": asdict(step),
+ 267:             "plan_valid": not issues,
+ 268:             "validation_issues": [str(issue) for issue in issues],
+ 269:             "message": (
+ 270:                 "Step added."
+ 271:                 if not issues
+ 272:                 else "Step added, but the plan still has validation issues."
+ 273:             ),
+ 274:         })
+ 275: 
+ 276:     def get_task_plan(self) -> str:
+ 277:         """Inspect the plan without assuming it is already valid."""
+ 278:         return _json_result(self._planner_status())
+ 279: 
+ 280:     def start_task_step(self, step_id: str) -> str:
+ 281:         """Start a dependency-ready step."""
+ 282:         step = self._require_planner().start_step(step_id)
+ 283:         return _json_result({
+ 284:             "success": True,
+ 285:             "step": asdict(step),
+ 286:         })
+ 287: 
+ 288:     def complete_task_step(
+ 289:         self,
+ 290:         step_id: str,
+ 291:         notes: str = "",
+ 292:     ) -> str:
+ 293:         """Complete an in-progress step."""
+ 294:         step = self._require_planner().complete_step(step_id, notes)
+ 295:         return _json_result({
+ 296:             "success": True,
+ 297:             "step": asdict(step),
+ 298:         })
+ 299: 
+ 300:     def block_task_step(self, step_id: str, reason: str) -> str:
+ 301:         """Record a blocked step."""
+ 302:         step = self._require_planner().block_step(step_id, reason)
+ 303:         return _json_result({
+ 304:             "success": True,
+ 305:             "step": asdict(step),
+ 306:         })
+ 307: 
+ 308:     def require_task_step_review(
+ 309:         self,
+ 310:         step_id: str,
+ 311:         reason: str,
+ 312:     ) -> str:
+ 313:         """Escalate a step for human review."""
+ 314:         step = self._require_planner().require_review(step_id, reason)
+ 315:         return _json_result({
+ 316:             "success": True,
+ 317:             "step": asdict(step),
+ 318:         })
+ 319: 
+ 320:     def reset_task_step(self, step_id: str, reason: str) -> str:
+ 321:         """Reset a blocked or review-required step."""
+ 322:         step = self._require_planner().reset_step(step_id, reason)
+ 323:         return _json_result({
+ 324:             "success": True,
+ 325:             "step": asdict(step),
+ 326:         })
+ 327: 
+ 328:     def record_evidence(
+ 329:         self,
+ 330:         evidence_id: str,
+ 331:         source_file: str,
+ 332:         location: str,
+ 333:         claim: str,
+ 334:         value: Any = None,
+ 335:         unit: str | None = None,
+ 336:         calculation_method: str | None = None,
+ 337:         metadata: dict[str, Any] | None = None,
+ 338:     ) -> str:
+ 339:         """Add one evidence record to the task's ledger."""
+ 340: 
+ 341:         if metadata is not None and not isinstance(metadata, dict):
+ 342:             raise ValueError("metadata must be a JSON object")
+ 343: 
+ 344:         record = EvidenceRecord(
+ 345:             evidence_id=evidence_id,
+ 346:             source_file=source_file,
+ 347:             location=location,
+ 348:             claim=claim,
+ 349:             value=value,
+ 350:             unit=unit,
+ 351:             calculation_method=calculation_method,
+ 352:             metadata=metadata or {},
+ 353:         )
+ 354: 
+ 355:         # Validate JSON compatibility before modifying the ledger.
+ 356:         _json_result(asdict(record))
+ 357: 
+ 358:         self.ledger.add(record)
+ 359: 
+ 360:         return _json_result({
+ 361:             "success": True,
+ 362:             "evidence_id": evidence_id,
+ 363:             "source_file": source_file,
+ 364:             "verification_status": record.verification_status,
+ 365:             "message": "Evidence recorded. It has not been independently verified.",
+ 366:         })
+ 367: 
+ 368:     def convert_units(
+ 369:         self,
+ 370:         value: float,
+ 371:         source_unit: str,
+ 372:         target_unit: str,
+ 373:     ) -> str:
+ 374:         """Perform a deterministic unit conversion."""
+ 375: 
+ 376:         converted = self.unit_guard.convert(
+ 377:             value,
+ 378:             source_unit,
+ 379:             target_unit,
+ 380:         )
+ 381: 
+ 382:         return _json_result({
+ 383:             "success": True,
+ 384:             "input_value": value,
+ 385:             "source_unit": source_unit,
+ 386:             "converted_value": converted,
+ 387:             "target_unit": target_unit,
+ 388:         })
+ 389: 
+ 390:     def verify_numeric(
+ 391:         self,
+ 392:         expected: float,
+ 393:         actual: float,
+ 394:         unit: str,
+ 395:         actual_unit: str | None = None,
+ 396:         absolute_tolerance: float = 1e-9,
+ 397:         relative_tolerance: float = 1e-6,
+ 398:         check_id: str = "numeric-check",
+ 399:         evidence_id: str | None = None,
+ 400:     ) -> str:
+ 401:         """Run an independent numerical consistency check."""
+ 402: 
+ 403:         result = self.verifier.check_numeric(
+ 404:             expected=expected,
+ 405:             actual=actual,
+ 406:             unit=unit,
+ 407:             actual_unit=actual_unit,
+ 408:             absolute_tolerance=absolute_tolerance,
+ 409:             relative_tolerance=relative_tolerance,
+ 410:             check_id=check_id,
+ 411:             evidence_id=evidence_id,
+ 412:         )
+ 413: 
+ 414:         return _json_result({
+ 415:             "success": True,
+ 416:             "verification": asdict(result),
+ 417:             "important_note": (
+ 418:                 "A passed numerical check does not establish engineering "
+ 419:                 "code compliance or professional approval."
+ 420:             ),
+ 421:         })
+ 422: 
+ 423:     def structura_status(self) -> str:
+ 424:         """Return a compact summary of the current task's STRUCTURA state."""
+ 425: 
+ 426:         validation_issues: list[str] = []
+ 427: 
+ 428:         try:
+ 429:             validation = self.ledger.validate()
+ 430: 
+ 431:             if isinstance(validation, (list, tuple)):
+ 432:                 validation_issues = [str(item) for item in validation]
+ 433:             elif validation is False:
+ 434:                 validation_issues = ["Evidence ledger validation failed"]
+ 435: 
+ 436:         except (TypeError, ValueError, RuntimeError) as exc:
+ 437:             validation_issues = [str(exc)]
+ 438: 
+ 439:         return _json_result({
+ 440:             "evidence": {
+ 441:                 "count": len(self.ledger),
+ 442:                 "valid": not validation_issues,
+ 443:                 "issues": validation_issues,
+ 444:             },
+ 445:             "verification": self.verifier.summary(),
+ 446:             "recovery": self.recovery.summary(),
+ 447:             "recovery_history_count": len(self.recovery.history),
+ 448:             "planner": self._planner_status(),
+ 449:         })
+ 450: 
+ 451:     def dispatch(self, name: str, arguments: dict[str, Any]) -> str:
+ 452:         """Dispatch one STRUCTURA tool call."""
+ 453: 
+ 454:         handlers = {
+ 455:             "record_evidence": self.record_evidence,
+ 456:             "convert_units": self.convert_units,
+ 457:             "verify_numeric": self.verify_numeric,
+ 458:             "structura_status": self.structura_status,
+ 459:             "initialize_task_plan": self.initialize_task_plan,
+ 460:             "add_task_step": self.add_task_step,
+ 461:             "get_task_plan": self.get_task_plan,
+ 462:             "start_task_step": self.start_task_step,
+ 463:             "complete_task_step": self.complete_task_step,
+ 464:             "block_task_step": self.block_task_step,
+ 465:             "require_task_step_review": self.require_task_step_review,
+ 466:             "reset_task_step": self.reset_task_step,
+ 467:         }
+ 468: 
+ 469:         handler = handlers.get(name)
+ 470: 
+ 471:         if handler is None:
+ 472:             return _json_result({
+ 473:                 "success": False,
+ 474:                 "error": f"Unknown STRUCTURA tool: {name}",
+ 475:             })
+ 476: 
+ 477:         if not isinstance(arguments, dict):
+ 478:             return _json_result({
+ 479:                 "success": False,
+ 480:                 "error": "Tool arguments must be a JSON object",
+ 481:             })
+ 482: 
+ 483:         try:
+ 484:             return handler(**arguments)
+ 485:         except (TypeError, ValueError, KeyError, RuntimeError) as exc:
+ 486:             return _json_result({
+ 487:                 "success": False,
+ 488:                 "error": f"{type(exc).__name__}: {exc}",
+ 489:             })
+
+========================================================================================
+AGENT DISPATCH AND TOOL REGISTRATION
+========================================================================================
+
+--- serve.py lines 51-70 ---
+  51: from structura.remote_completion import (
+  52:     assess_remote_completion,
+  53:     build_remote_completion_tool,
+  54: )
+  55: from structura.document_intelligence import (
+  56:     build_pdf_extraction_tool,
+  57:     extract_pdf_text,
+  58: )
+  59: from structura.project_inspector import (
+  60:     build_project_inspector_tool,
+  61:     inspect_project_inventory,
+  62: )
+  63: 
+  64: MODEL = os.environ.get("MODEL_NAME", "")
+  65: # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
+  66: # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
+  67: # overrides it.
+  68: MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+  69: EFFORT = os.environ.get("REASONING_EFFORT") or (
+  70:     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+
+--- serve.py lines 52-71 ---
+  52:     assess_remote_completion,
+  53:     build_remote_completion_tool,
+  54: )
+  55: from structura.document_intelligence import (
+  56:     build_pdf_extraction_tool,
+  57:     extract_pdf_text,
+  58: )
+  59: from structura.project_inspector import (
+  60:     build_project_inspector_tool,
+  61:     inspect_project_inventory,
+  62: )
+  63: 
+  64: MODEL = os.environ.get("MODEL_NAME", "")
+  65: # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
+  66: # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
+  67: # overrides it.
+  68: MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+  69: EFFORT = os.environ.get("REASONING_EFFORT") or (
+  70:     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+  71: )
+
+--- serve.py lines 56-75 ---
+  56:     build_pdf_extraction_tool,
+  57:     extract_pdf_text,
+  58: )
+  59: from structura.project_inspector import (
+  60:     build_project_inspector_tool,
+  61:     inspect_project_inventory,
+  62: )
+  63: 
+  64: MODEL = os.environ.get("MODEL_NAME", "")
+  65: # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
+  66: # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
+  67: # overrides it.
+  68: MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+  69: EFFORT = os.environ.get("REASONING_EFFORT") or (
+  70:     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+  71: )
+  72: # OpenAI's GPT-6 models only support function tools combined with
+  73: # reasoning_effort on the Responses API. Other models also switch to
+  74: # /v1/responses if /v1/chat/completions returns a 400 directing them there.
+  75: RESPONSES_MODELS = ("gpt-6",)
+
+--- serve.py lines 152-171 ---
+ 152: 
+ 153: SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
+ 154: starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+ 155: 
+ 156: How to work:
+ 157: - For an unfamiliar or multi-file engineering project, call inspect_project early to inventory the supplied project folder.
+ 158: - Review the inventory before choosing files for detailed inspection; prioritize files relevant to the task.
+ 159: - Use the inventory to identify PDFs, spreadsheets, drawings, CAD/BIM files, engineering data, and supporting documentation.
+ 160: - Use extract_pdf_text to read relevant PDF documents; inspect bounded page ranges and preserve page-number references in engineering evidence.
+ 161: - Keep project inspection bounded. Use the file-reading tools to examine relevant contents and record their actual source locations; an inventory alone does not establish what a file contains.
+ 162: - Read the whole task, then look at the files you were given before choosing an approach.
+ 163: - For multi-step engineering tasks, initialize a STRUCTURA task plan before execution.
+ 164: - Break complex work into ordered steps with clear inputs, dependencies, and expected deliverables.
+ 165: - Use get_task_plan to inspect the plan and identify ready steps before starting work.
+ 166: - Start a step only when its dependencies are completed; mark it complete only after checking its results.
+ 167: - If a step cannot proceed or needs professional judgment, mark it blocked or review_required rather than claiming success.
+ 168: - Update the plan as the task evolves; avoid unnecessary planning for simple one-step tasks.
+ 169: - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+ 170: - Record important engineering inputs and source locations with record_evidence.
+ 171: - Use convert_units for physical unit conversions.
+
+--- serve.py lines 155-174 ---
+ 155: 
+ 156: How to work:
+ 157: - For an unfamiliar or multi-file engineering project, call inspect_project early to inventory the supplied project folder.
+ 158: - Review the inventory before choosing files for detailed inspection; prioritize files relevant to the task.
+ 159: - Use the inventory to identify PDFs, spreadsheets, drawings, CAD/BIM files, engineering data, and supporting documentation.
+ 160: - Use extract_pdf_text to read relevant PDF documents; inspect bounded page ranges and preserve page-number references in engineering evidence.
+ 161: - Keep project inspection bounded. Use the file-reading tools to examine relevant contents and record their actual source locations; an inventory alone does not establish what a file contains.
+ 162: - Read the whole task, then look at the files you were given before choosing an approach.
+ 163: - For multi-step engineering tasks, initialize a STRUCTURA task plan before execution.
+ 164: - Break complex work into ordered steps with clear inputs, dependencies, and expected deliverables.
+ 165: - Use get_task_plan to inspect the plan and identify ready steps before starting work.
+ 166: - Start a step only when its dependencies are completed; mark it complete only after checking its results.
+ 167: - If a step cannot proceed or needs professional judgment, mark it blocked or review_required rather than claiming success.
+ 168: - Update the plan as the task evolves; avoid unnecessary planning for simple one-step tasks.
+ 169: - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+ 170: - Record important engineering inputs and source locations with record_evidence.
+ 171: - Use convert_units for physical unit conversions.
+ 172: - Use verify_numeric to independently check important numerical results.
+ 173: - Use structura_status to review evidence and verification state before finishing.
+ 174: - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
+
+--- serve.py lines 608-627 ---
+ 608:     self.tools: list[dict[str, Any]] = []
+ 609: 
+ 610:   async def start(self) -> None:
+ 611:     """Initializes the MCP session and fetches the server's tool list."""
+ 612:     await self.initialize()
+ 613:     self.tools = await self.list_tools()
+ 614: 
+ 615:   async def call(self, name: str, arguments: dict[str, Any]) -> str:
+ 616:     """Calls tool `name` on the MCP server and formats the result as text.
+ 617: 
+ 618:     Args:
+ 619:       name: Unprefixed MCP tool name on this server.
+ 620:       arguments: Tool input arguments dictionary.
+ 621: 
+ 622:     Returns:
+ 623:       Formatted text output (prefixed with `error: ` if `isError` is set).
+ 624:     """
+ 625:     result = await self.call_tool(name, arguments)
+ 626:     parts = []
+ 627:     content = (
+
+--- serve.py lines 841-860 ---
+ 841:     self.structura = StructuraToolbox()
+ 842:     self.structura_tools = build_structura_tools()
+ 843:     self.structura_tool_names = frozenset(
+ 844:         item["function"]["name"] for item in self.structura_tools
+ 845:     )
+ 846:     self.tools = (
+ 847:         list(TOOLS)
+ 848:         + self.structura_tools
+ 849:         + [build_remote_completion_tool()]
+ 850:         + [build_project_inspector_tool()]
+ 851:         + [build_pdf_extraction_tool()]
+ 852:     )
+ 853:     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+ 854:     self.messages: list[dict[str, Any]] = []
+ 855:     self.prompt_tokens = 0
+ 856:     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
+ 857:     # lowered by shrink_output when the endpoint refuses that many), or less
+ 858:     # when the context window has less room beside the prompt.
+ 859:     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+ 860:     self.context_window: int | None = None  # learned from a context-full error
+
+--- serve.py lines 846-865 ---
+ 846:     self.tools = (
+ 847:         list(TOOLS)
+ 848:         + self.structura_tools
+ 849:         + [build_remote_completion_tool()]
+ 850:         + [build_project_inspector_tool()]
+ 851:         + [build_pdf_extraction_tool()]
+ 852:     )
+ 853:     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+ 854:     self.messages: list[dict[str, Any]] = []
+ 855:     self.prompt_tokens = 0
+ 856:     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
+ 857:     # lowered by shrink_output when the endpoint refuses that many), or less
+ 858:     # when the context window has less room beside the prompt.
+ 859:     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+ 860:     self.context_window: int | None = None  # learned from a context-full error
+ 861:     self.max_output = self.output_ceiling  # the limit the last call asked for
+ 862:     # max_tokens once an endpoint refuses this one
+ 863:     self.token_limit = "max_completion_tokens"
+ 864:     # empty once an endpoint refuses it
+ 865:     self.effort = {"reasoning_effort": EFFORT}
+
+--- serve.py lines 1542-1561 ---
+1542:     )
+1543:     await self.session.usage(
+1544:         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
+1545:     )
+1546: 
+1547:   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+1548:     """Dispatches a tool call by `name` and returns its clipped text output.
+1549: 
+1550:     Args:
+1551:       name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
+1552:         `mcp_find`, `mcp_call`, or a direct MCP tool name).
+1553:       args: Parsed tool arguments dictionary.
+1554: 
+1555:     Returns:
+1556:       The tool output or error string.
+1557:     """
+1558:     await self.session.log(f"{name} {json.dumps(args)[:400]}")
+1559:     try:
+1560:       if name == "extract_pdf_text":
+1561:         try:
+
+--- serve.py lines 1555-1574 ---
+1555:     Returns:
+1556:       The tool output or error string.
+1557:     """
+1558:     await self.session.log(f"{name} {json.dumps(args)[:400]}")
+1559:     try:
+1560:       if name == "extract_pdf_text":
+1561:         try:
+1562:           result = await extract_pdf_text(
+1563:               self.session,
+1564:               self.session.workdir,
+1565:               args.get("path"),
+1566:               args.get("start_page", 1),
+1567:               args.get("max_pages", 5),
+1568:               args.get("max_chars", 12000),
+1569:           )
+1570:           return clip(json.dumps(result, ensure_ascii=False))
+1571:         except (ValueError, RuntimeError) as exc:
+1572:           return f"error: PDF extraction failed: {exc}"
+1573:       if name == "inspect_project":
+1574:         try:
+
+--- serve.py lines 1557-1576 ---
+1557:     """
+1558:     await self.session.log(f"{name} {json.dumps(args)[:400]}")
+1559:     try:
+1560:       if name == "extract_pdf_text":
+1561:         try:
+1562:           result = await extract_pdf_text(
+1563:               self.session,
+1564:               self.session.workdir,
+1565:               args.get("path"),
+1566:               args.get("start_page", 1),
+1567:               args.get("max_pages", 5),
+1568:               args.get("max_chars", 12000),
+1569:           )
+1570:           return clip(json.dumps(result, ensure_ascii=False))
+1571:         except (ValueError, RuntimeError) as exc:
+1572:           return f"error: PDF extraction failed: {exc}"
+1573:       if name == "inspect_project":
+1574:         try:
+1575:           inventory = await inspect_project_inventory(
+1576:               self.session,
+
+--- serve.py lines 1568-1587 ---
+1568:               args.get("max_chars", 12000),
+1569:           )
+1570:           return clip(json.dumps(result, ensure_ascii=False))
+1571:         except (ValueError, RuntimeError) as exc:
+1572:           return f"error: PDF extraction failed: {exc}"
+1573:       if name == "inspect_project":
+1574:         try:
+1575:           inventory = await inspect_project_inventory(
+1576:               self.session,
+1577:               args.get("max_files", 500),
+1578:               args.get("max_depth", 8),
+1579:           )
+1580:           return clip(json.dumps(inventory, ensure_ascii=False))
+1581:         except (ValueError, RuntimeError) as exc:
+1582:           return f"error: project inspection failed: {exc}"
+1583:       if name == "structura_completion_check":
+1584:         return clip(await assess_remote_completion(
+1585:             self.session,
+1586:             self.session.workdir,
+1587:             args.get("required_deliverables"),
+
+--- serve.py lines 1570-1589 ---
+1570:           return clip(json.dumps(result, ensure_ascii=False))
+1571:         except (ValueError, RuntimeError) as exc:
+1572:           return f"error: PDF extraction failed: {exc}"
+1573:       if name == "inspect_project":
+1574:         try:
+1575:           inventory = await inspect_project_inventory(
+1576:               self.session,
+1577:               args.get("max_files", 500),
+1578:               args.get("max_depth", 8),
+1579:           )
+1580:           return clip(json.dumps(inventory, ensure_ascii=False))
+1581:         except (ValueError, RuntimeError) as exc:
+1582:           return f"error: project inspection failed: {exc}"
+1583:       if name == "structura_completion_check":
+1584:         return clip(await assess_remote_completion(
+1585:             self.session,
+1586:             self.session.workdir,
+1587:             args.get("required_deliverables"),
+1588:             self.structura,
+1589:         ))

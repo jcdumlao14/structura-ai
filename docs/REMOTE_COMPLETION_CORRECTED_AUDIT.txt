@@ -1,0 +1,9 @@
+[PASS] completion_tool_factory_imported
+[PASS] completion_handler_imported
+[PASS] completion_tool_registered_in_agent_tools
+[PASS] completion_handler_dispatched
+[PASS] remote_task_workdir_passed
+[PASS] structura_toolbox_passed
+[PASS] compileall
+
+RESULT: 7/7

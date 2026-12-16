@@ -1,0 +1,521 @@
+{
+  "project_root": "C:\\Users\\kambar\\ple-small-dataset\\tasks\\wind-diaphragm-shear\\environment\\filesystem\\final_batch4__structural_task5_wind_diaphragm_shear__blind\\project",
+  "mesh_levels": {
+    "L1": {
+      "nodes": 445,
+      "q4_elements": 396,
+      "element_properties": 396,
+      "coordinate_elements": 396,
+      "bars": 130,
+      "bar_placeholders": 130,
+      "bar_types": {
+        "CHORD": 84,
+        "COLLECTOR": 32,
+        "OPENING_COLLECTOR": 14
+      },
+      "bar_lines": {
+        "C-S": 24,
+        "C-N1": 18,
+        "C-N2": 6,
+        "C-E": 14,
+        "C-E2": 4,
+        "C-W": 18,
+        "K-N2": 18,
+        "K-E2": 14,
+        "O-S": 4,
+        "O-N": 4,
+        "O-W": 3,
+        "O-E": 3
+      },
+      "individual_pier_springs": 73,
+      "combined_springs": 66,
+      "q4_missing_node_references": 0,
+      "bar_missing_node_references": 0,
+      "spring_sum_mismatches": 0,
+      "zones": {
+        "Z11": 36,
+        "Z12": 36,
+        "Z13": 36,
+        "Z21": 36,
+        "Z22": 32,
+        "Z23": 34,
+        "Z31": 36,
+        "Z32": 32,
+        "Z33": 34,
+        "Z41": 36,
+        "Z42": 36,
+        "Z43": 12
+      }
+    },
+    "L2": {
+      "nodes": 1682,
+      "q4_elements": 1584,
+      "element_properties": 1584,
+      "coordinate_elements": 1584,
+      "bars": 260,
+      "bar_placeholders": 260,
+      "bar_types": {
+        "CHORD": 168,
+        "COLLECTOR": 64,
+        "OPENING_COLLECTOR": 28
+      },
+      "bar_lines": {
+        "C-S": 48,
+        "C-N1": 36,
+        "C-N2": 12,
+        "C-E": 28,
+        "C-E2": 8,
+        "C-W": 36,
+        "K-N2": 36,
+        "K-E2": 28,
+        "O-S": 8,
+        "O-N": 8,
+        "O-W": 6,
+        "O-E": 6
+      },
+      "individual_pier_springs": 73,
+      "combined_springs": 72,
+      "q4_missing_node_references": 0,
+      "bar_missing_node_references": 0,
+      "spring_sum_mismatches": 0,
+      "zones": {
+        "Z11": 144,
+        "Z12": 144,
+        "Z13": 144,
+        "Z21": 144,
+        "Z22": 128,
+        "Z23": 136,
+        "Z31": 144,
+        "Z32": 128,
+        "Z33": 136,
+        "Z41": 144,
+        "Z42": 144,
+        "Z43": 48
+      }
+    },
+    "L3": {
+      "nodes": 6532,
+      "q4_elements": 6336,
+      "element_properties": 6336,
+      "coordinate_elements": 6336,
+      "bars": 520,
+      "bar_placeholders": 520,
+      "bar_types": {
+        "CHORD": 336,
+        "COLLECTOR": 128,
+        "OPENING_COLLECTOR": 56
+      },
+      "bar_lines": {
+        "C-S": 96,
+        "C-N1": 72,
+        "C-N2": 24,
+        "C-E": 56,
+        "C-E2": 16,
+        "C-W": 72,
+        "K-N2": 72,
+        "K-E2": 56,
+        "O-S": 16,
+        "O-N": 16,
+        "O-W": 12,
+        "O-E": 12
+      },
+      "individual_pier_springs": 73,
+      "combined_springs": 73,
+      "q4_missing_node_references": 0,
+      "bar_missing_node_references": 0,
+      "spring_sum_mismatches": 0,
+      "zones": {
+        "Z11": 576,
+        "Z12": 576,
+        "Z13": 576,
+        "Z21": 576,
+        "Z22": 512,
+        "Z23": 544,
+        "Z31": 576,
+        "Z32": 512,
+        "Z33": 544,
+        "Z41": 576,
+        "Z42": 576,
+        "Z43": 192
+      }
+    }
+  },
+  "load_cases": {
+    "L1": {
+      "W01": {
+        "rows": 84,
+        "unique_nodes": 84,
+        "sum_Fx_kip": 1.6657840001000008,
+        "sum_Fy_kip": -181.17875600009998,
+        "sum_Mz_kip_ft": -22057.089123996993,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W02": {
+        "rows": 84,
+        "unique_nodes": 84,
+        "sum_Fx_kip": -93.61539999969999,
+        "sum_Fy_kip": -163.75876599949999,
+        "sum_Mz_kip_ft": -13396.007657958,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W03": {
+        "rows": 84,
+        "unique_nodes": 84,
+        "sum_Fx_kip": -104.44111999989998,
+        "sum_Fy_kip": 2.4293580003,
+        "sum_Mz_kip_ft": 7197.876763016,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W04": {
+        "rows": 84,
+        "unique_nodes": 84,
+        "sum_Fx_kip": -93.515086,
+        "sum_Fy_kip": 163.27662599999996,
+        "sum_Mz_kip_ft": 26188.829569996997,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W05": {
+        "rows": 84,
+        "unique_nodes": 84,
+        "sum_Fx_kip": 1.744645000200021,
+        "sum_Fy_kip": 181.14553700020005,
+        "sum_Mz_kip_ft": 21397.264197991983,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W06": {
+        "rows": 84,
+        "unique_nodes": 84,
+        "sum_Fx_kip": 95.67475300010003,
+        "sum_Fy_kip": 162.8450729998,
+        "sum_Mz_kip_ft": 13147.398792979,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W07": {
+        "rows": 84,
+        "unique_nodes": 84,
+        "sum_Fx_kip": 106.60337000000003,
+        "sum_Fy_kip": 2.910896000000002,
+        "sum_Mz_kip_ft": -6516.420442019,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W08": {
+        "rows": 84,
+        "unique_nodes": 84,
+        "sum_Fx_kip": 94.69350300030001,
+        "sum_Fy_kip": -164.4306819999,
+        "sum_Mz_kip_ft": -26371.78801503,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W09": {
+        "rows": 445,
+        "unique_nodes": 445,
+        "sum_Fx_kip": 1.2493380000748882,
+        "sum_Fy_kip": -135.8840670000753,
+        "sum_Mz_kip_ft": -10020.38162699775,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W10": {
+        "rows": 445,
+        "unique_nodes": 445,
+        "sum_Fx_kip": 1.249338000075118,
+        "sum_Fy_kip": -135.88406700007567,
+        "sum_Mz_kip_ft": -23065.25205899775,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W11": {
+        "rows": 445,
+        "unique_nodes": 445,
+        "sum_Fx_kip": -78.33083999992502,
+        "sum_Fy_kip": 1.8220185002250056,
+        "sum_Mz_kip_ft": 8218.317812262001,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W12": {
+        "rows": 445,
+        "unique_nodes": 445,
+        "sum_Fx_kip": -78.33083999992502,
+        "sum_Fy_kip": 1.8220185002250073,
+        "sum_Mz_kip_ft": 2578.497332262001,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      }
+    },
+    "L2": {
+      "W01": {
+        "rows": 168,
+        "unique_nodes": 168,
+        "sum_Fx_kip": 1.6657839997000232,
+        "sum_Fy_kip": -181.178756,
+        "sum_Mz_kip_ft": -22057.089123975995,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W02": {
+        "rows": 168,
+        "unique_nodes": 168,
+        "sum_Fx_kip": -93.61540000019998,
+        "sum_Fy_kip": -163.7587660003001,
+        "sum_Mz_kip_ft": -13396.00765805099,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W03": {
+        "rows": 168,
+        "unique_nodes": 168,
+        "sum_Fx_kip": -104.44112000030003,
+        "sum_Fy_kip": 2.4293580000000023,
+        "sum_Mz_kip_ft": 7197.8767629745,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W04": {
+        "rows": 168,
+        "unique_nodes": 168,
+        "sum_Fx_kip": -93.51508600040005,
+        "sum_Fy_kip": 163.27662599989986,
+        "sum_Mz_kip_ft": 26188.829570021502,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W05": {
+        "rows": 168,
+        "unique_nodes": 168,
+        "sum_Fx_kip": 1.744644999999994,
+        "sum_Fy_kip": 181.14553699980007,
+        "sum_Mz_kip_ft": 21397.264198012504,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W06": {
+        "rows": 168,
+        "unique_nodes": 168,
+        "sum_Fx_kip": 95.67475300010005,
+        "sum_Fy_kip": 162.84507299950002,
+        "sum_Mz_kip_ft": 13147.398792919006,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W07": {
+        "rows": 168,
+        "unique_nodes": 168,
+        "sum_Fx_kip": 106.60337000020004,
+        "sum_Fy_kip": 2.9108959997999966,
+        "sum_Mz_kip_ft": -6516.420442047502,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W08": {
+        "rows": 168,
+        "unique_nodes": 168,
+        "sum_Fx_kip": 94.69350299980003,
+        "sum_Fy_kip": -164.43068200059994,
+        "sum_Mz_kip_ft": -26371.788015055496,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W09": {
+        "rows": 1682,
+        "unique_nodes": 1682,
+        "sum_Fx_kip": 1.249337999775123,
+        "sum_Fy_kip": -135.88406700000147,
+        "sum_Mz_kip_ft": -10020.381626982,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W10": {
+        "rows": 1682,
+        "unique_nodes": 1682,
+        "sum_Fx_kip": 1.2493379997748966,
+        "sum_Fy_kip": -135.88406699999973,
+        "sum_Mz_kip_ft": -23065.25205898199,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W11": {
+        "rows": 1682,
+        "unique_nodes": 1682,
+        "sum_Fx_kip": -78.330840000225,
+        "sum_Fy_kip": 1.822018499999877,
+        "sum_Mz_kip_ft": 8218.317812230873,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W12": {
+        "rows": 1682,
+        "unique_nodes": 1682,
+        "sum_Fx_kip": -78.33084000022497,
+        "sum_Fy_kip": 1.822018499999878,
+        "sum_Mz_kip_ft": 2578.4973322308742,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      }
+    },
+    "L3": {
+      "W01": {
+        "rows": 336,
+        "unique_nodes": 336,
+        "sum_Fx_kip": 1.6657840004999764,
+        "sum_Fy_kip": -181.17875600029993,
+        "sum_Mz_kip_ft": -22057.08912416799,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W02": {
+        "rows": 336,
+        "unique_nodes": 336,
+        "sum_Fx_kip": -93.61540000009998,
+        "sum_Fy_kip": -163.75876599899976,
+        "sum_Mz_kip_ft": -13396.00765792976,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W03": {
+        "rows": 336,
+        "unique_nodes": 336,
+        "sum_Fx_kip": -104.44111999989997,
+        "sum_Fy_kip": 2.429357999299999,
+        "sum_Mz_kip_ft": 7197.876762949501,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W04": {
+        "rows": 336,
+        "unique_nodes": 336,
+        "sum_Fx_kip": -93.5150859997,
+        "sum_Fy_kip": 163.27662600050007,
+        "sum_Mz_kip_ft": 26188.829570098747,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W05": {
+        "rows": 336,
+        "unique_nodes": 336,
+        "sum_Fx_kip": 1.744645000400016,
+        "sum_Fy_kip": 181.14553700150012,
+        "sum_Mz_kip_ft": 21397.26419803475,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W06": {
+        "rows": 336,
+        "unique_nodes": 336,
+        "sum_Fx_kip": 95.67475300049998,
+        "sum_Fy_kip": 162.84507299960006,
+        "sum_Mz_kip_ft": 13147.398792954498,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W07": {
+        "rows": 336,
+        "unique_nodes": 336,
+        "sum_Fx_kip": 106.60336999970002,
+        "sum_Fy_kip": 2.9108960005999958,
+        "sum_Mz_kip_ft": -6516.4204418677455,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W08": {
+        "rows": 336,
+        "unique_nodes": 336,
+        "sum_Fx_kip": 94.69350300000002,
+        "sum_Fy_kip": -164.4306819995999,
+        "sum_Mz_kip_ft": -26371.788014918995,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W09": {
+        "rows": 6532,
+        "unique_nodes": 6532,
+        "sum_Fx_kip": 1.2493380003748824,
+        "sum_Fy_kip": -135.88406700022554,
+        "sum_Mz_kip_ft": -10020.381627125998,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W10": {
+        "rows": 6532,
+        "unique_nodes": 6532,
+        "sum_Fx_kip": 1.2493380003751084,
+        "sum_Fy_kip": -135.8840670002239,
+        "sum_Mz_kip_ft": -23065.252059125985,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W11": {
+        "rows": 6532,
+        "unique_nodes": 6532,
+        "sum_Fx_kip": -78.33083999992584,
+        "sum_Fy_kip": 1.8220184994750341,
+        "sum_Mz_kip_ft": 8218.317812212148,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      },
+      "W12": {
+        "rows": 6532,
+        "unique_nodes": 6532,
+        "sum_Fx_kip": -78.33083999992407,
+        "sum_Fy_kip": 1.8220184994750328,
+        "sum_Mz_kip_ft": 2578.497332212121,
+        "missing_node_references": 0,
+        "coordinate_mismatches": 0
+      }
+    }
+  },
+  "deck_candidates": {
+    "rows": 192,
+    "zones": 12,
+    "candidate_counts_by_zone": {
+      "Z11": 16,
+      "Z12": 16,
+      "Z13": 16,
+      "Z21": 16,
+      "Z22": 16,
+      "Z23": 16,
+      "Z31": 16,
+      "Z32": 16,
+      "Z33": 16,
+      "Z41": 16,
+      "Z42": 16,
+      "Z43": 16
+    },
+    "unique_products": [
+      "D16-36/7-4",
+      "D16-36/9-4",
+      "D16-36/9-5",
+      "D16-36/9-6",
+      "D18-36/7-2",
+      "D18-36/7-4",
+      "D18-36/9-4",
+      "D18-36/9-5",
+      "D20-36/4-2",
+      "D20-36/7-2",
+      "D20-36/7-4",
+      "D20-36/9-4",
+      "D22-36/4-2",
+      "D22-36/4-4",
+      "D22-36/7-2",
+      "D22-36/7-4"
+    ],
+    "products_available": 16,
+    "selected_assignments": 0,
+    "note": "Candidate alternatives only; no product selection is made by this preflight."
+  },
+  "checks": {
+    "errors": [],
+    "warnings": [],
+    "error_count": 0,
+    "warning_count": 0,
+    "status": "PASS"
+  }
+}

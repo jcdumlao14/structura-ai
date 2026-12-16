@@ -1,0 +1,22 @@
+L2 ASD PIER REACTION ALLOCATION AUDIT
+========================================================================
+Basis: 0.6W ASD; spring reactions allocated by individual pier stiffness.
+Individual pier input rows: 73
+Unique solver node/axis groups: 72
+Scenario count: 12
+Combined reaction rows: 864
+Allocated pier-scenario records: 876
+Stiffness mapping discrepancies: 0
+Reaction allocation discrepancies: 0
+
+GOVERNING PANEL REACTION ENVELOPES
+------------------------------------------------------------------------
+E: panel=E05 scenario=W03 axis=X absolute panel reaction=2.617025 kip
+E2: panel=E204 scenario=W10 axis=X absolute panel reaction=1.309563 kip
+N1: panel=N110 scenario=W01 axis=Y absolute panel reaction=4.732802 kip
+N2: panel=N202 scenario=W10 axis=Y absolute panel reaction=2.979272 kip
+S: panel=S07 scenario=W05 axis=Y absolute panel reaction=4.874407 kip
+W: panel=W05 scenario=W07 axis=X absolute panel reaction=2.249186 kip
+
+NOTE:
+These are diaphragm spring reactions allocated to pier records. They are not, by themselves, wall wind base shear, overturning moment, tie-down uplift, or a complete connection design.

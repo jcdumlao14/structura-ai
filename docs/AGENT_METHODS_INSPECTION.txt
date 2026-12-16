@@ -1,0 +1,381 @@
+================================================================================
+CLASS Agent: lines 800-1779
+================================================================================
+
+METHOD __init__: lines 803-821
+--------------------------------------------------------------------------------
+  def __init__(self, session: taskbridge.Session):
+    self.session = session
+    self.tools = list(TOOLS)
+    self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+    self.messages: list[dict[str, Any]] = []
+    self.prompt_tokens = 0
+    # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
+    # lowered by shrink_output when the endpoint refuses that many), or less
+    # when the context window has less room beside the prompt.
+    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+    self.context_window: int | None = None  # learned from a context-full error
+    self.max_output = self.output_ceiling  # the limit the last call asked for
+    # max_tokens once an endpoint refuses this one
+    self.token_limit = "max_completion_tokens"
+    # empty once an endpoint refuses it
+    self.effort = {"reasoning_effort": EFFORT}
+    # whether calls go to the Responses API rather than Chat Completions
+    self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+    self.finish_margin = FINISH_MARGIN_SEC
+
+METHOD run: lines 823-917
+--------------------------------------------------------------------------------
+  async def run(self) -> str:
+    """Runs the agent tool-calling loop until the task is complete.
+
+    Returns:
+      The final summary message produced by the agent.
+    """
+    mcp = await self.connect_mcp()
+    left = self.session.time_left()
+    # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
+    # short task's time
+    self.finish_margin = (
+        FINISH_MARGIN_SEC
+        if left is None
+        else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
+    )
+    self.messages = [
+        {
+            "role": "system",
+            "content": SYSTEM.format(
+                workdir=self.session.workdir,
+                mcp=mcp,
+                minutes=int(left / 60) if left else "unlimited",
+            ),
+        },
+        {"role": "user", "content": self.session.instruction},
+    ]
+    # head: the text of an answer cut off at the output limit
+    nudges, head = 0, ""
+    while True:
+      left = self.session.time_left()
+      if left is not None and left < self.finish_margin:
+        return await self.finish("Time is almost up.")
+      try:
+        reply = await self.complete(head=head)
+      except OutOfTime:
+        return await self.finish(
+            "Time is almost up, and the model is not answering."
+        )
+      # what it streamed is the answer if the summary call fails too
+      except CutOff:
+        return await self.finish("Time is almost up.")
+      arguments = [parse_arguments(call) for call in reply.calls.values()]
+      if reply.text or reply.calls:
+        # A turn with neither (its output went to hidden reasoning, or a content
+        # filter stopped it) is not sent back: endpoints refuse an assistant
+        # message with null content and no tool calls.
+        self.messages.append(reply.message())
+      text = visible(head + reply.text)
+      if text:
+        self.session.final_message = text
+      if not reply.calls:
+        if visible(reply.text) and reply.finish == "length":
+          # cut off at the output limit: ask for the rest, and reset the
+          # empty-turn count
+          nudges, head = 0, head + reply.text
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  f"Your reply was cut off at the {self.max_output}-token"
+                  " output limit. Continue where it stopped, and put long"
+                  " content in files with write_file rather than in a reply."
+              ),
+          })
+          continue
+        if visible(reply.text) or nudges >= 2:
+          return text or self.session.final_message
+        nudges += 1  # only consecutive empty turns end the run
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "Continue the task; when it is done, answer with "
+                "your summary of the deliverables."
+            ),
+        })
+        continue
+      nudges, head = 0, ""
+      for call, args in zip(reply.calls.values(), arguments):
+        result = (
+            await self.run_tool(call["name"], args)
+            if isinstance(args, dict)
+            else args
+        )
+        if reply.finish == "length" and isinstance(args, str):
+          result += (
+              f" Your reply hit the {self.max_output}-token output limit; write"
+              " large files in parts."
+          )
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+      left = self.session.time_left()
+      if left is not None:
+        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self.prompt_tokens > self.compact_at():
+        await self.compact()
+
+METHOD finish: lines 919-949
+--------------------------------------------------------------------------------
+  async def finish(self, why: str) -> str:
+    """Prompts the model for a final summary without tools when time is up.
+
+    Args:
+      why: Reason string prepended to the wrap-up prompt.
+
+    Returns:
+      The final summary text, falling back to `self.session.final_message`.
+    """
+    self.messages.append({
+        "role": "user",
+        "content": (
+            f"{why} Stop working now and answer with your final "
+            "summary: what you delivered, where, and the key results."
+        ),
+    })
+    left = self.session.time_left()
+    # the summary call gets taskbridge.time_share(left, 30) seconds, and at
+    # least 5
+    reserve = (
+        0 if left is None else left - max(5, taskbridge.time_share(left, 30))
+    )
+    try:
+      text = visible(
+          (
+              await self.complete(tool_choice="none", reserve=reserve, head="")
+          ).text
+      )
+    except (CutOff, openai.OpenAIError, OutOfTime):
+      text = ""
+    return text or self.session.final_message
+
+METHOD connect_mcp: lines 951-1008
+--------------------------------------------------------------------------------
+  async def connect_mcp(self) -> str:
+    """Connects to the task's MCP servers and registers their tools.
+
+    Exposes a small set of MCP tools directly as OpenAI functions; for larger
+    tool sets, lists their names in the system prompt and exposes `mcp_find`
+    and `mcp_call`.
+
+    Returns:
+      The system-prompt section describing the available MCP tools.
+    """
+    for spec in self.session.mcp_servers:
+      server = MCPServer(self.session, spec)
+      try:
+        await server.start()
+      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+        continue
+      for t in server.tools:
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+        self.mcp[unique_name(name, self.mcp)] = (server, t)
+      await self.session.log(
+          f"MCP server {server.name}: {len(server.tools)} tools"
+      )
+    if not self.mcp:
+      return ""
+    functions = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": (t.get("description") or t["name"])[:1024],
+                "parameters": (
+                    {
+                        k: v
+                        for k, v in (t.get("inputSchema") or {}).items()
+                        if k != "$schema"
+                    }
+                    or {"type": "object", "properties": {}}
+                ),
+            },
+        }
+        for name, (_, t) in self.mcp.items()
+    ]
+    if (
+        len(json.dumps(functions)) <= DIRECT_MCP_CHARS
+        and len(self.tools) + len(functions) <= MAX_TOOLS
+    ):
+      self.tools += functions
+      return MCP_DIRECT
+    self.tools += MCP_TOOLS
+    servers: dict[str, list[str]] = {}
+    for name, (server, _) in self.mcp.items():
+      servers.setdefault(server.name, []).append(name)
+    return MCP_CATALOG.format(
+        catalog="\n".join(
+            f"{s}: {', '.join(names)}" for s, names in servers.items()
+        )
+    )
+
+METHOD run_tool: lines 1500-1543
+--------------------------------------------------------------------------------
+  async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    """Dispatches a tool call by `name` and returns its clipped text output.
+
+    Args:
+      name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
+        `mcp_find`, `mcp_call`, or a direct MCP tool name).
+      args: Parsed tool arguments dictionary.
+
+    Returns:
+      The tool output or error string.
+    """
+    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    try:
+      if name == "mcp_call":
+        name, args = str(args.get("tool", "")), args.get("arguments") or {}
+        args = json.loads(args) if isinstance(args, str) else args
+        if name not in self.mcp:
+          return f"error: no tool named {name!r}; use mcp_find"
+      if name in self.mcp:
+        server, t = self.mcp[name]
+        return clip(await server.call(t["name"], args))
+      if name == "mcp_find":
+        return self.find_mcp(str(args.get("query", "")))
+      handler = {
+          "bash": self.bash,
+          "read_file": self.read_file,
+          "write_file": self.write_file,
+          "edit_file": self.edit_file,
+      }.get(name)
+      return (
+          clip(await handler(**args))
+          if handler
+          else f"error: there is no tool named {name}"
+      )
+    except taskbridge.TaskError as exc:
+      return f"error: {exc}"
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+      return f"error: {type(exc).__name__}: {exc}"
+
+METHOD bash: lines 1560-1582
+--------------------------------------------------------------------------------
+  async def bash(self, command: str, timeout_sec: int = 120) -> str:
+    """Executes `command` with bash in the task container.
+
+    Args:
+      command: Shell command string to run.
+      timeout_sec: Timeout in seconds, cut to end before the time kept for the
+        final summary.
+
+    Returns:
+      Formatted exit code and command output string.
+    """
+    cap = int(self.session.limits.get("exec_timeout_sec") or 600)
+    left = self.session.time_left()
+    if left is not None:
+      cap = min(cap, max(1, int(left - self.finish_margin)))
+    result = await self.session.exec(
+        command, taskbridge.positive_int(timeout_sec, 120, cap)
+    )
+    note = " (timed out)" if result.get("timed_out") else ""
+    return (
+        "exit code"
+        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+    )
+
+METHOD read_file: lines 1584-1599
+--------------------------------------------------------------------------------
+  async def read_file(self, path: str) -> str:
+    """Reads a UTF-8 text file from `path` in the task container.
+
+    Args:
+      path: File path inside the task container.
+
+    Returns:
+      Decoded file contents, or a notice if the file is binary or empty.
+    """
+    data = await self.session.read_file(self.path(path))
+    if b"\0" in data[:8192]:
+      return (
+          f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
+          " (python3, unzip -l, ...)"
+      )
+    return data.decode("utf-8", "replace") or "(empty file)"
+
+METHOD write_file: lines 1601-1617
+--------------------------------------------------------------------------------
+  async def write_file(
+      self, path: str, content: str, append: bool = False
+  ) -> str:
+    """Writes or appends `content` to `path` in the task container.
+
+    Args:
+      path: Destination file path inside the task container.
+      content: Text content to write.
+      append: Whether to append to the file instead of overwriting.
+
+    Returns:
+      Confirmation string with the resulting file size in bytes.
+    """
+    size = await self.session.write_file(
+        self.path(path), content, append=bool(append)
+    )
+    return f"{path} now holds {size} bytes"
+
+METHOD edit_file: lines 1619-1647
+--------------------------------------------------------------------------------
+  async def edit_file(
+      self, path: str, old_text: str, new_text: str, replace_all: bool = False
+  ) -> str:
+    """Replaces `old_text` with `new_text` in `path` inside the task container.
+
+    Args:
+      path: Target file path inside the task container.
+      old_text: Substring to search for.
+      new_text: Replacement string.
+      replace_all: Whether to replace all occurrences instead of requiring one.
+
+    Returns:
+      Confirmation string or an error message if `old_text` is missing or
+      ambiguous.
+    """
+    text = (await self.session.read_file(self.path(path))).decode("utf-8")
+    count = text.count(old_text) if old_text else 0
+    if count == 0:
+      return f"error: old_text was not found in {path}"
+    if count > 1 and not replace_all:
+      return (
+          f"error: old_text occurs {count} times in {path}; add context to make"
+          " it unique, or set replace_all"
+      )
+    await self.session.write_file(
+        self.path(path),
+        text.replace(old_text, new_text, -1 if replace_all else 1),
+    )
+    return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+
+================================================================================
+FUNCTION solve: lines 1782-1796
+================================================================================
+async def solve(session: taskbridge.Session) -> str:
+  """Runs `Agent` on `session` and returns the final answer.
+
+  Args:
+    session: Active task session.
+
+  Returns:
+    The final summary string returned by the agent.
+  """
+  print(
+      f"task: workdir {session.workdir}, model {MODEL},"
+      f" {len(session.mcp_servers)} MCP server(s)",
+      file=sys.stderr,
+  )
+  return await Agent(session).run()

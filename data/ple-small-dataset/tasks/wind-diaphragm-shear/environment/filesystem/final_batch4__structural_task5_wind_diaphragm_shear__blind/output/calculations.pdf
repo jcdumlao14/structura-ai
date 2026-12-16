@@ -1,0 +1,139 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 3287 >>
+stream
+BT
+/F1 9 Tf
+42 756 Td
+12 TL
+( A2 WIND DIAPHRAGM - PRELIMINARY CALCULATIONS / DESIGN CHECK SUMMARY) Tj
+T*
+(Status: PRELIMINARY - NOT FOR CONSTRUCTION) Tj
+T*
+() Tj
+T*
+(1. DESIGN BASIS) Tj
+T*
+(2021 IBC / ASCE 7-16; Risk Category III; V=115 mph; Exposure C; Kd=0.85.) Tj
+T*
+(Kzt=1.19 per TS-2026-02. Wall Cp uses qh at mean roof height.) Tj
+T*
+(qh recorded = 33.1513 psf. Parapet qp at +31 ft = 33.86933 psf; at +36 ft = 34.95251 psf.) Tj
+T*
+(ASD conversion: 0.6W. Deck omega_d=2.35.) Tj
+T*
+() Tj
+T*
+(2. GEOMETRY AND MODEL) Tj
+T*
+(L2 mesh: 1682 nodes, 1584 Q4 elements, 260 bars, 73 pier springs.) Tj
+T*
+(Roof gross footprint 43,200 sf; net diaphragm area 39,600 sf.) Tj
+T*
+(Q4 bilinear membrane elements, 2x2 Gauss integration; discrete pier springs.) Tj
+T*
+() Tj
+T*
+(3. TRIAL MEMBER BASIS) Tj
+T*
+(Deck: D22-36/4-2; nominal shear 980 plf; ASD allowable 417.0213 plf.) Tj
+T*
+(Catalog G-prime=17.8 kip/in. Capacity-screen export has inconsistent stiffness value; reconcile span basis.) Tj
+T*
+(Chord/collector: PL6x1/2, area 3.0 in2, trial only; ASD allowables 90 kip tension / 54 kip compression.) Tj
+T*
+() Tj
+T*
+(4. L2 ASD MODEL RESULTS) Tj
+T*
+(12 ASD scenarios W01-W12; 0.6W applied to wind loads.) Tj
+T*
+(Maximum L2 ASD element unit shear = 107.327448 plf \(W08\).) Tj
+T*
+(Maximum L2 bar force magnitude = 1.414785 kip \(W08\).) Tj
+T*
+(Maximum absolute nodal displacement = 0.0889 in \(W01\).) Tj
+T*
+(Solver residual and global force balance reported within numerical tolerances.) Tj
+T*
+() Tj
+T*
+(5. SERVICEABILITY AND CAPACITY AUDITS) Tj
+T*
+(EOR 8.2 relative deflection audit: 40,368 / 40,368 checks passed; limit 0.55 in.) Tj
+T*
+(EOR 8.3 pier drift audit: 876 / 876 checks passed; limit h/400 = 0.84 in.) Tj
+T*
+(Deck capacity audit: 19,008 / 19,008 element-scenario checks passed against 417.0213 plf.) Tj
+T*
+(PL6 trial bar capacity audit: reported tension and compression demands below tabulated allowables.) Tj
+T*
+(These are model and trial-screen results, not a complete delegated connection/foundation design.) Tj
+T*
+() Tj
+T*
+(6. MESH CONVERGENCE - OPEN NONCONFORMANCE) Tj
+T*
+(L1: 10 ft mesh, 396 elements, max shear 59.5787 plf, W01 W-line reaction 16.861530872 kip.) Tj
+T*
+(L2: 5 ft mesh, 1584 elements, max shear 107.3274 plf, W01 W-line reaction 15.072794701 kip.) Tj
+T*
+(L3: 2.5 ft mesh, 6336 elements, max shear 188.0569 plf, W01 W-line reaction 13.959581989 kip.) Tj
+T*
+(L2-to-L3 W01 reaction change = 7.9745%; EOR 9.7 limit = 5%. RESULT: FAIL.) Tj
+T*
+(No spring redistribution or reaction interpolation was used to manufacture convergence.) Tj
+T*
+() Tj
+T*
+(7. PRELIMINARY PROCUREMENT) Tj
+T*
+(Deck area = 39,600.0 sf; deck unit rate = $3.05/sf.) Tj
+T*
+(Chord/collector total length = 1,300.00 ft; trial installed rate = $2.85/lb.) Tj
+T*
+(Preliminary E1 embed count parsed = 0; rate = $185/embed.) Tj
+T*
+(Cost worksheet excludes pending tie-downs, final connection design, foundation work, and unpriced scope.) Tj
+T*
+() Tj
+T*
+(8. ENGINEERING CLOSEOUT) Tj
+T*
+(Resolve deck G-prime/span discrepancy and convergence disposition.) Tj
+T*
+(Finalize chord/collector sections, splices, and connections.) Tj
+T*
+(Complete embed, base connection, tie-down, overturning, panel stability, and foundation checks.) Tj
+T*
+(Obtain EOR review before design release or construction use.) Tj
+T*
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000191 00000 n 
+0000000317 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+3656
+%%EOF

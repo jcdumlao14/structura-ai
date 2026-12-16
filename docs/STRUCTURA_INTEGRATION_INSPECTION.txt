@@ -1,0 +1,726 @@
+
+===============================================================================
+1. SERVE.PY: IMPORTS, CONFIGURATION, SYSTEM PROMPT AND TOOL DEFINITIONS
+===============================================================================
+1: # Copyright 2026 Google LLC
+2: #
+3: # Licensed under the Apache License, Version 2.0 (the "License");
+4: # you may not use this file except in compliance with the License.
+5: # You may obtain a copy of the License at
+6: #
+7: #     http://www.apache.org/licenses/LICENSE-2.0
+8: #
+9: # Unless required by applicable law or agreed to in writing, software
+10: # distributed under the License is distributed on an "AS IS" BASIS,
+11: # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+12: # See the License for the specific language governing permissions and
+13: # limitations under the License.
+14: 
+15: """Tool-calling harness for any OpenAI-compatible model endpoint.
+16: 
+17: Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. The model
+18: works in the task container through four built-in tools (`bash`, `read_file`,
+19: `write_file`, `edit_file`) plus the task's own MCP tools, and finishes when it
+20: provides a complete answer without calling a tool. That answer becomes the final
+21: message. Calls go to the Chat Completions API, or to the Responses API for
+22: OpenAI's GPT-6 models (`RESPONSES_MODELS`).
+23: 
+24: Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
+25: `COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
+26: for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+27: """
+28: 
+29: from __future__ import annotations
+30: 
+31: import asyncio
+32: import json
+33: import os
+34: import posixpath
+35: import re
+36: import sys
+37: import types
+38: from typing import Any
+39: 
+40: import openai
+41: import taskbridge
+42: 
+43: MODEL = os.environ.get("MODEL_NAME", "")
+44: # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
+45: # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
+46: # overrides it.
+47: MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+48: EFFORT = os.environ.get("REASONING_EFFORT") or (
+49:     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+50: )
+51: # OpenAI's GPT-6 models only support function tools combined with
+52: # reasoning_effort on the Responses API. Other models also switch to
+53: # /v1/responses if /v1/chat/completions returns a 400 directing them there.
+54: RESPONSES_MODELS = ("gpt-6",)
+55: RESPONSES_ONLY = re.compile(
+56:     r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
+57: )
+58: # Claude reuses a cached prompt prefix only where a request marks one
+59: # (marked()); other models cache on their own.
+60: CACHE_MARK = "claude" in MODEL.lower()
+61: COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+62: TOOL_RESULT_CHARS = 30_000
+63: # MCP tools are offered as functions up to this many characters of JSON in all
+64: DIRECT_MCP_CHARS = 40_000
+65: # functions one request may offer (OpenAI's limit), the built-in four included
+66: MAX_TOOLS = 128
+67: KEEP_RECENT_RESULTS = 12
+68: FINISH_MARGIN_SEC = 180
+69: RETRY_WAITS = (5, 15, 30, 60, 120)
+70: # How endpoints word an error saying the conversation no longer fits (xAI's:
+71: # "maximum prompt length is N but the request contains M tokens"). OpenAI's
+72: # error for too many tools ("'tools': array too long") does not match.
+73: CONTEXT_FULL = re.compile(
+74:     r"context.?(length|window|size|limit)|maximum context|too many"
+75:     r" tokens|prompt is too long|maximum prompt length"
+76:     r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
+77:     r"|exceed[^.]{0,40}(token|context)",
+78:     re.I,
+79: )
+80: # The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
+81: # Gemini and xAI word them in such an error.
+82: WINDOW_RE = re.compile(
+83:     r"maximum context length (?:is |of )?(\d+)"
+84:     r"|context (?:window|length|size)(?: limit)?(?: is| of)? (\d+)"
+85:     r"|tokens? > (\d+) maximum|maximum number of tokens allowed \((\d+)\)"
+86:     r"|maximum prompt length is (\d+)",
+87:     re.I,
+88: )
+89: PROMPT_RE = re.compile(
+90:     r"(\d+) input tokens|(\d+) in the messages|prompt is too long: (\d+)"
+91:     r"|input token count \((\d+)\)|request contains (\d+) tokens",
+92:     re.I,
+93: )
+94: MIN_OUTPUT = 1024  # the fewest output tokens to ask for
+95: # characters an unread tool result keeps, however full the context
+96: UNREAD_KEEP = 600
+97: # tokens left free in the window, since tokenizers count a little differently
+98: CONTEXT_MARGIN = 1024
+99: # How endpoints word an error refusing a parameter or value outright, unlike one
+100: # that names a smaller maximum.
+101: UNSUPPORTED = re.compile(
+102:     r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support|not"
+103:     r" (allowed|permitted)"
+104:     r"|extra (inputs|fields)|unexpected",
+105:     re.I,
+106: )
+107: # The standard fields of a streamed tool call, of its function, and of a reply's
+108: # delta. Any other field an endpoint sends goes back with the message: Gemini
+109: # refuses a tool call without its thought signature, which comes in the call's
+110: # extra_content.
+111: CALL_FIELDS = {"index", "id", "type", "function"}
+112: FUNCTION_FIELDS = {"name", "arguments"}
+113: DELTA_FIELDS = {
+114:     "role",
+115:     "content",
+116:     "tool_calls",
+117:     "function_call",
+118:     "refusal",
+119:     "audio",
+120:     "annotations",
+121:     "reasoning_content",
+122:     "reasoning",
+123: }
+124: 
+125: client = openai.AsyncOpenAI(
+126:     base_url=os.environ.get("MODEL_BASE_URL"),
+127:     api_key=os.environ.get("MODEL_API_KEY") or "none",
+128:     max_retries=0,
+129:     timeout=900,
+130: )
+131: 
+132: SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
+133: starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+134: 
+135: How to work:
+136: - Read the whole task, then look at the files you were given before choosing an approach.
+137: - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+138: - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
+139: - Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
+140: improve it.
+141: - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
+142: container, so they are real files of that format.
+143: - Before you finish, open every deliverable again and check that it is complete and readable.
+144: - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+145: 
+146: When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
+147: and the key results. That answer is graded together with your files."""
+148: 
+149: MCP_DIRECT = """
+150: 
+151: The task also offers its own tools (the functions named <server>__<tool>)."""
+152: 
+153: MCP_CATALOG = """
+154: 
+155: The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call \
+156: to run it.
+157: {catalog}"""
+158: 
+159: SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
+160: continue without them: what the task requires, what you found in the files, every file you created or changed (with \
+161: its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+162: 
+163: 
+164: def tool(
+165:     name: str, description: str, required: list[str], **properties: Any
+
+===============================================================================
+2. SERVE.PY: MCP AND REPLY IMPLEMENTATION
+===============================================================================
+566: class MCPServer(taskbridge.MCPClient):
+567:   """Client wrapper for a single task MCP server and its discovered tools."""
+568: 
+569:   def __init__(self, session: taskbridge.Session, spec: dict[str, Any]):
+570:     super().__init__(session, spec["url"], client="custom-harness")
+571:     self.name = spec["name"]
+572:     self.tools: list[dict[str, Any]] = []
+573: 
+574:   async def start(self) -> None:
+575:     """Initializes the MCP session and fetches the server's tool list."""
+576:     await self.initialize()
+577:     self.tools = await self.list_tools()
+578: 
+579:   async def call(self, name: str, arguments: dict[str, Any]) -> str:
+580:     """Calls tool `name` on the MCP server and formats the result as text.
+581: 
+582:     Args:
+583:       name: Unprefixed MCP tool name on this server.
+584:       arguments: Tool input arguments dictionary.
+585: 
+586:     Returns:
+587:       Formatted text output (prefixed with `error: ` if `isError` is set).
+588:     """
+589:     result = await self.call_tool(name, arguments)
+590:     parts = []
+591:     content = (
+592:         result.get("content") if isinstance(result.get("content"), list) else []
+593:     )
+594:     for item in content:
+595:       kind = item.get("type") if isinstance(item, dict) else None
+596:       if kind == "text":
+597:         parts.append(str(item.get("text", "")))
+598:       elif kind == "resource":
+599:         parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
+600:       elif kind == "resource_link":  # its uri, name and mimeType
+601:         parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
+602:       else:
+603:         parts.append(f"[{kind or 'unknown'} content not shown]")
+604:     if not parts and result.get("structuredContent") is not None:
+605:       parts.append(json.dumps(result["structuredContent"]))
+606:     text = "\n".join(parts) or "(no content)"
+607:     return f"error: {text}" if result.get("isError") else text
+608: 
+609: 
+610: class Reply:
+611:   """Accumulates a streamed chat-completion response and its tool calls."""
+612: 
+613:   def __init__(self):
+614:     self.text, self.reasoning, self.calls, self.usage, self.finish = (
+615:         "",
+616:         "",
+617:         {},
+618:         None,
+619:         None,
+620:     )
+621:     self.extra = {}  # fields beyond DELTA_FIELDS, sent back with the message
+622:     self._by_index, self._by_id, self._last = {}, {}, None
+623: 
+624:   def add_call(self, part: Any) -> None:
+625:     """Adds one streamed tool-call delta to the accumulated calls.
+626: 
+627:     Groups deltas by `index`, or by `id` when an endpoint omits or reuses
+628:     `index`. Deltas with neither continue the most recent call unless
+629:     `_another_call` detects a new call boundary. Preserves provider-specific
+630:     extra fields on both the call and its `function`.
+631: 
+632:     Args:
+633:       part: Streamed tool-call delta object from a completion chunk.
+634:     """
+635:     index, call_id = (
+636:         getattr(part, "index", None),
+637:         getattr(part, "id", None) or "",
+638:     )
+639:     function = getattr(part, "function", None)
+640:     name = (getattr(function, "name", None) or "") if function else ""
+641:     key = self._by_index.get(index) if index is not None else None
+642:     if (
+643:         key is not None
+644:         and call_id
+645:         and self.calls[key]["id"] not in ("", call_id)
+646:     ):
+647:       key = None
+648:     if (
+649:         key is not None
+650:         and not call_id
+651:         and name
+652:         and self._another_call(self.calls[key], name)
+653:     ):
+654:       key = None
+655:     if key is None and call_id:
+656:       key = self._by_id.get(call_id)
+657:     if (
+658:         key is None
+659:         and index is None
+660:         and not call_id
+661:         and self._last is not None
+662:         and not (name and self._another_call(self.calls[self._last], name))
+663:     ):
+664:       key = self._last
+665:     if key is None:
+666:       key = len(self.calls)
+667:       self.calls[key] = {
+668:           "id": "",
+669:           "name": "",
+670:           "arguments": "",
+671:           "extra": {},
+672:           "function_extra": {},
+673:       }
+674:     if index is not None:
+675:       self._by_index[index] = key
+676:     if call_id:
+677:       self._by_id[call_id] = key
+678:     call = self.calls[key]
+679:     call["id"] = call["id"] or call_id
+680:     call["name"] = call["name"] or name
+681:     call["arguments"] += (
+682:         (getattr(function, "arguments", None) or "") if function else ""
+683:     )
+684:     call["extra"] = merged(call["extra"], extra_fields(part, CALL_FIELDS))
+685:     if function:
+686:       call["function_extra"] = merged(
+687:           call["function_extra"], extra_fields(function, FUNCTION_FIELDS)
+688:       )
+689:     self._last = key
+690: 
+691:   @staticmethod
+692:   def _another_call(call: dict[str, Any], name: str) -> bool:
+693:     """Checks whether a nameless-ID delta for `name` starts a new tool call.
+694: 
+695:     Returns `True` when `call` already has a function name and either `name`
+696:     differs or `call["arguments"]` is already a complete JSON object.
+697: 
+698:     Args:
+699:       call: Currently accumulating tool-call dictionary.
+700:       name: Function name on the incoming delta.
+701: 
+702:     Returns:
+703:       `True` if the delta begins a separate tool call, else `False`.
+704:     """
+705:     if not call["name"]:
+706:       return False
+707:     if name != call["name"]:
+708:       return True
+709:     try:
+710:       return isinstance(json.loads(call["arguments"]), dict)
+711:     except ValueError:
+712:       return False
+713: 
+714:   def message(self) -> dict[str, Any]:
+715:     """Builds the assistant message dict for the conversation history.
+716: 
+717:     Preserves provider-specific fields while stripping unsigned thinking blocks
+718:     that Claude would reject.
+719: 
+720:     Returns:
+721:       The formatted assistant message dictionary.
+722:     """
+723:     message = {**self.extra, "role": "assistant", "content": self.text or None}
+724:     if self.calls:
+725:       message["tool_calls"] = [
+726:           {
+727:               **c["extra"],
+728:               "id": c["id"],
+729:               "type": "function",
+730:               "function": {
+731:                   **c["function_extra"],
+732:                   "name": c["name"],
+733:                   "arguments": c["arguments"],
+734:               },
+735:           }
+736:           for c in self.calls.values()
+737:       ]
+738:     if self.reasoning:
+739:       message["reasoning_content"] = self.reasoning
+740:     return drop_thinking(message, unless=signed)
+741: 
+742: 
+743: class OutOfTime(Exception):  # pylint: disable=g-bad-exception-name
+744:   """Raised when retrying a failed model call would exceed the time budget."""
+745: 
+746: 
+747: class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
+748:   """Raised when a streamed reply is cut off by its per-call deadline."""
+749: 
+750: 
+751: class StreamBadRequest(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
+752:   """Raised when an SSE stream reports a non-retryable bad request error.
+753: 
+754:   OpenAI streams report errors via `type` and `code` strings (such as
+755:   `invalid_request_error` or `context_length_exceeded`) instead of an HTTP 400
+756:   status. Treating them as 400-equivalent allows `remedy()` to adjust the
+757:   request rather than retrying it unchanged.
+758:   """
+759: 
+760: 
+761: # `type` or `code` values of an in-stream error that mark a bad request
+762: BAD_REQUEST = frozenset({
+763:     "invalid_request_error",
+764:     "context_length_exceeded",
+765:     "invalid_value",
+766:     "invalid_prompt",
+767: })
+768: 
+769: 
+770: def stream_error(error: Any) -> openai.OpenAIError:
+771:   """Classifies an in-stream error object as a bad request or a truncated stream.
+772: 
+773:   Args:
+774:     error: Error object or dict reported inside an SSE stream.
+775: 
+776:   Returns:
+777:     `StreamBadRequest` if the error type, code, or message indicates an invalid
+778:     request or context overflow; otherwise `StreamCut` so the call is retried.
+779:   """
+780:   def field(name: str) -> Any:
+781:     if isinstance(error, dict):
+782:       return error.get(name)
+783:     return getattr(error, name, None)
+784: 
+785:   message = str(field("message") or "")
+786:   named = {field("type"), field("code")} & BAD_REQUEST
+787:   if named or CONTEXT_FULL.search(message):
+788:     return StreamBadRequest(message)
+789:   return StreamCut(f"the stream reported an error: {message}")
+790: 
+791: 
+792: class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
+793:   """Raised when an SSE stream ends before reporting a finish reason.
+794: 
+795:   Indicates a dropped connection, proxy timeout, or transient in-stream error.
+796:   The partial response is discarded and the call is retried.
+797:   """
+798: 
+799: 
+
+===============================================================================
+3. SERVE.PY: TASK ENTRY POINT AND SERVER STARTUP
+===============================================================================
+1782: async def solve(session: taskbridge.Session) -> str:
+1783:   """Runs `Agent` on `session` and returns the final answer.
+1784: 
+1785:   Args:
+1786:     session: Active task session.
+1787: 
+1788:   Returns:
+1789:     The final summary string returned by the agent.
+1790:   """
+1791:   print(
+1792:       f"task: workdir {session.workdir}, model {MODEL},"
+1793:       f" {len(session.mcp_servers)} MCP server(s)",
+1794:       file=sys.stderr,
+1795:   )
+1796:   return await Agent(session).run()
+1797: 
+1798: 
+1799: if __name__ == "__main__":
+1800:   taskbridge.run(solve)
+
+===============================================================================
+4. TASKBRIDGE.PY: EXECUTION, FILE ACCESS AND TOOL COMMUNICATION
+===============================================================================
+221:   async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
+222:     """Runs `bash -c command` inside the task container in `workdir`.
+223: 
+224:     Args:
+225:       command: Shell command string to execute.
+226:       timeout_sec: Timeout in seconds (clamped to `1..MAX_TIMEOUT_SEC`).
+227: 
+228:     Returns:
+229:       Result dictionary with `exit_code`, `output`, `truncated`, and
+230:       `timed_out`.
+231: 
+232:     Raises:
+233:       TaskError: If the command is invalid or the evaluator reports an error.
+234:       Cancelled: If the session is cancelled while waiting.
+235:     """
+236:     result = await self.request(
+237:         "exec",
+238:         command=_text("exec: the command", command),
+239:         timeout_sec=_seconds(timeout_sec),
+240:     )
+241:     if not result.get("ok", True):
+242:       raise TaskError(result.get("error"))
+243:     return result
+244: 
+245:   async def read_file(self, path: str) -> bytes:
+246:     """Reads the entire contents of `path` from the task container.
+247: 
+248:     Args:
+249:       path: File path inside the task container.
+250: 
+251:     Returns:
+252:       Raw bytes of the file.
+253: 
+254:     Raises:
+255:       TaskError: If the read fails or the file exceeds the 10 MB single-read
+256:         limit.
+257:       Cancelled: If the session is cancelled while waiting.
+258:     """
+259:     result = await self.read_result(path)
+260:     if not result.get("ok"):
+261:       raise TaskError(result.get("error"))
+262:     if result.get("truncated"):
+263:       raise TaskError(
+264:           f"{path} is {result.get('size')} bytes, over the 10 MB a read"
+265:           " returns; read it in parts"
+266:       )
+267:     return base64.b64decode(result["content_b64"])
+268: 
+269:   async def read_result(self, path: str) -> dict[str, Any]:
+270:     """Sends a `read_file` request and returns the raw evaluator result.
+271: 
+272:     Args:
+273:       path: File path inside the task container.
+274: 
+275:     Returns:
+276:       Evaluator result dictionary with `ok`, `content_b64`, `size`, and
+277:       `truncated` (or `error`).
+278:     """
+279:     return await self.request(
+280:         "read_file", path=_text("read_file: the path", path)
+281:     )
+282: 
+283:   async def write_file(
+284:       self, path: str, data: bytes | str, append: bool = False
+285:   ) -> int:
+286:     """Writes `data` to `path` in the task container in `WRITE_CHUNK` parts.
+287: 
+288:     Args:
+289:       path: Destination path inside the task container.
+290:       data: Bytes or UTF-8 string content to write.
+291:       append: Whether to append to an existing file instead of overwriting.
+292: 
+293:     Returns:
+294:       The resulting file size in bytes as reported by the evaluator.
+295: 
+296:     Raises:
+297:       TaskError: If `path` or `data` is invalid or the write fails.
+298:       Cancelled: If the session is cancelled while waiting.
+299:     """
+300:     path = _text("write_file: the path", path)
+301:     if not isinstance(data, (bytes, bytearray, str)):
+302:       raise TaskError("write_file: the data is bytes or text")
+303:     data = data.encode() if isinstance(data, str) else bytes(data)
+304:     size = 0
+305:     for start in range(0, max(len(data), 1), WRITE_CHUNK):
+306:       chunk = data[start : start + WRITE_CHUNK]
+307:       result = await self.request(
+308:           "write_file",
+309:           path=path,
+310:           append=bool(append) or start > 0,
+311:           content_b64=base64.b64encode(chunk).decode(),
+312:       )
+313:       if not result.get("ok"):
+314:         raise TaskError(result.get("error"))
+315:       size = result.get("size", size)
+316:     return size
+317: 
+318:   async def http(
+319:       self,
+320:       url: str,
+321:       method: str = "POST",
+322:       headers: dict[str, str] | None = None,
+323:       body: bytes = b"",
+324:       timeout_sec: int = 120,
+325:   ) -> dict[str, Any]:
+326:     """Performs an HTTP request inside the task container to an MCP server.
+327: 
+328:     Args:
+329:       url: Target URL under one of the task's `mcp_servers`.
+330:       method: HTTP method (`GET`, `POST`, `DELETE`, `PUT`, `PATCH`, `HEAD`,
+331:         `OPTIONS`).
+332:       headers: Optional mapping of HTTP request header names to values.
+333:       body: Request body bytes (at most `MAX_HTTP_BYTES`).
+334:       timeout_sec: Request timeout in seconds.
+335: 
+336:     Returns:
+337:       A dictionary with `status`, `headers`, `body` (bytes), and `truncated`.
+338: 
+339:     Raises:
+340:       TaskError: If the request parameters are disallowed or the evaluator
+341:         returns `ok: false`.
+342:       Cancelled: If the session is cancelled while waiting.
+343:     """
+344:     url = _text("http: the url", url)
+345:     if not mcp_allows(url, self.mcp_servers):
+346:       raise TaskError(
+347:           f"http: {url} is not one of the task's MCP servers, nor a path"
+348:           " under one"
+349:       )
+350:     method = str(method or "GET").upper()
+351:     if method not in HTTP_METHODS:
+352:       raise TaskError(f"http: the method is one of {', '.join(HTTP_METHODS)}")
+353:     headers = headers or {}
+354:     if not isinstance(headers, dict) or not all(
+355:         isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+356:     ):
+357:       raise TaskError("http: the headers are names and values, as text")
+358:     for k, v in headers.items():
+359:       _text("http: a header", f"{k}:{v}")
+360:     if not isinstance(body, (bytes, bytearray)):
+361:       raise TaskError("http: the body is bytes")
+362:     if len(body) > MAX_HTTP_BYTES:
+363:       raise TaskError(
+364:           f"http: the body is {len(body)} bytes, over the {MAX_HTTP_BYTES} an"
+365:           " http request carries"
+366:       )
+367:     result = await self.request(
+368:         "http",
+369:         url=url,
+370:         method=method,
+371:         headers=headers,
+372:         timeout_sec=_seconds(timeout_sec),
+373:         body_b64=base64.b64encode(body).decode(),
+374:     )
+375:     if not result.get("ok", True):
+376:       raise TaskError(result.get("error"))
+377:     return {
+378:         "status": result["status"],
+379:         "headers": result.get("headers") or {},
+380:         "body": base64.b64decode(result.get("body_b64") or ""),
+381:         "truncated": bool(result.get("truncated")),
+382:     }
+383: 
+384:   async def log(self, text: str) -> None:
+385:     """Sends a progress log message (up to 20,000 characters) to the evaluator.
+
+===============================================================================
+5. PROJECT FILE: submission.yaml
+===============================================================================
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: structura-ai
+model_api: google-cloud/gpt-oss-120b
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+# gpt-oss 120B's context window is 131,072 tokens: compact the prompt at 90,000, which leaves room for the default
+# 32,000-token reply (raise it for a model with a larger window)
+env:
+  COMPACT_AT_TOKENS: "90000"
+
+
+===============================================================================
+5. PROJECT FILE: harness.py
+===============================================================================
+"""STRUCTURA AI evidence ledger."""
+
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+import json
+
+
+@dataclass
+class EvidenceRecord:
+    evidence_id: str
+    source_file: str
+    location: str
+    claim: str
+    value: Any = None
+    unit: str | None = None
+
+
+class EvidenceLedger:
+    """Stores traceable evidence used in engineering decisions."""
+
+    def __init__(self):
+        self.records: dict[str, EvidenceRecord] = {}
+
+    def add(self, record: EvidenceRecord) -> None:
+        if not record.evidence_id.strip():
+            raise ValueError("Evidence ID cannot be empty.")
+        if not record.source_file.strip():
+            raise ValueError("Source file cannot be empty.")
+        if record.evidence_id in self.records:
+            raise ValueError(
+                f"Duplicate evidence ID: {record.evidence_id}"
+            )
+        self.records[record.evidence_id] = record
+
+    def get(self, evidence_id: str) -> EvidenceRecord:
+        return self.records[evidence_id]
+
+    def validate(self) -> list[str]:
+        errors = []
+        for key, record in self.records.items():
+            if key != record.evidence_id:
+                errors.append(f"{key}: evidence ID mismatch")
+            if not record.claim.strip():
+                errors.append(f"{key}: missing claim")
+            if not record.location.strip():
+                errors.append(f"{key}: missing source location")
+        return errors
+
+    def export(self, path: str | Path) -> None:
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        payload = [asdict(item) for item in self.records.values()]
+        destination.write_text(
+            json.dumps(payload, indent=2),
+            encoding="utf-8",
+        )
+
+
+===============================================================================
+5. PROJECT FILE: src/structura/__init__.py
+===============================================================================
+"""STRUCTURA AI engineering agent harness."""
+__version__ = "0.1.0"
+
+
+===============================================================================
+5. PROJECT FILE: src/structura/planner.py
+===============================================================================
+"""Engineering task planning.
+
+Planning logic will be integrated after inspecting the PLE protocol.
+"""
+
+
+===============================================================================
+5. PROJECT FILE: src/structura/verifier.py
+===============================================================================
+"""Independent engineering verification.
+
+Deterministic calculation and constraint checks will be added here.
+"""
+
+
+===============================================================================
+5. PROJECT FILE: src/structura/unit_guard.py
+===============================================================================
+"""Engineering dimensional and unit validation."""
+
+
+===============================================================================
+5. PROJECT FILE: src/structura/recovery.py
+===============================================================================
+"""Deadline-aware failure recovery."""

@@ -1,0 +1,197 @@
+
+================================================================================
+FILE: src\structura\verifier.py
+================================================================================
+
+CLASS: EngineeringVerifier
+
+METHOD: __init__ | ASYNC: False
+41:     def __init__(self, ledger: EvidenceLedger | None = None) -> None:
+42:         self.ledger = ledger
+43:         self.results: list[VerificationResult] = []
+
+METHOD: check_numeric | ASYNC: False
+56:     def check_numeric(
+57:         self,
+58:         expected: Real,
+59:         actual: Real,
+60:         unit: str,
+61:         *,
+62:         actual_unit: str | None = None,
+63:         absolute_tolerance: float = 1e-9,
+64:         relative_tolerance: float = 1e-6,
+65:         check_id: str = "numeric-check",
+66:         evidence_id: str | None = None,
+67:     ) -> VerificationResult:
+68:         """Compare two values after converting them to the same unit.
+69: 
+70:         The allowed error is:
+71:             absolute_tolerance + relative_tolerance * abs(expected)
+72: 
+73:         Invalid inputs or incompatible units require review rather than
+74:         being silently treated as a successful check.
+75:         """
+76:         try:
+77:             expected_value = self._finite_number(expected, "Expected value")
+78:             actual_value = self._finite_number(actual, "Actual value")
+79:             abs_tol = self._finite_number(
+80:                 absolute_tolerance, "Absolute tolerance"
+81:             )
+82:             rel_tol = self._finite_number(
+83:                 relative_tolerance, "Relative tolerance"
+84:             )
+85: 
+86:             if abs_tol < 0 or rel_tol < 0:
+87:                 raise ValueError("Tolerances cannot be negative.")
+88: 
+89:             expected_unit = UnitGuard.normalize_unit(unit)
+90:             supplied_actual_unit = actual_unit or unit
+91:             converted_actual = UnitGuard.convert(
+92:                 actual_value, supplied_actual_unit, expected_unit
+93:             )
+94: 
+95:             error = abs(expected_value - converted_actual)
+96:             allowed_error = abs_tol + rel_tol * abs(expected_value)
+97:             passed = error <= allowed_error
+98: 
+99:             result = VerificationResult(
+100:                 check_id=check_id,
+101:                 status="passed" if passed else "failed",
+102:                 message=(
+103:                     "Values agree within the configured tolerance."
+104:                     if passed
+105:                     else "Values differ beyond the configured tolerance."
+106:                 ),
+107:                 expected=expected_value,
+108:                 actual=converted_actual,
+109:                 unit=expected_unit,
+110:                 absolute_error=error,
+111:                 allowed_error=allowed_error,
+112:                 evidence_id=evidence_id,
+113:             )
+114: 
+115:         except (TypeError, ValueError, OverflowError) as exc:
+116:             result = VerificationResult(
+117:                 check_id=check_id,
+118:                 status="review_required",
+119:                 message=f"Verification could not be completed: {exc}",
+120:                 evidence_id=evidence_id,
+121:             )
+122: 
+123:         self.results.append(result)
+124:         self._update_evidence(result)
+125:         return result
+
+METHOD: summary | ASYNC: False
+200:     def summary(self) -> dict[str, int]:
+201:         """Return counts of verification outcomes."""
+202:         return {
+203:             status: sum(
+204:                 result.status == status for result in self.results
+205:             )
+206:             for status in ("passed", "failed", "review_required")
+207:         }
+
+================================================================================
+FILE: src\structura\recovery.py
+================================================================================
+
+CLASS: RecoveryController
+
+METHOD: __init__ | ASYNC: False
+83:     def __init__(
+84:         self,
+85:         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+86:         base_delay: float = DEFAULT_BASE_DELAY,
+87:         max_delay: float = DEFAULT_MAX_DELAY,
+88:     ) -> None:
+89:         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
+90:             raise TypeError("max_attempts must be an integer.")
+91:         if max_attempts < 1:
+92:             raise ValueError("max_attempts must be at least 1.")
+93: 
+94:         if isinstance(base_delay, bool) or not isinstance(base_delay, (int, float)):
+95:             raise TypeError("base_delay must be numeric.")
+96:         if isinstance(max_delay, bool) or not isinstance(max_delay, (int, float)):
+97:             raise TypeError("max_delay must be numeric.")
+98: 
+99:         if base_delay < 0 or max_delay < 0:
+100:             raise ValueError("Recovery delays cannot be negative.")
+101:         if base_delay > max_delay:
+102:             raise ValueError("base_delay cannot exceed max_delay.")
+103: 
+104:         self.max_attempts = max_attempts
+105:         self.base_delay = float(base_delay)
+106:         self.max_delay = float(max_delay)
+107:         self._attempts: dict[str, int] = {}
+108:         self._history: list[RecoveryDecision] = []
+
+METHOD: history | ASYNC: False
+215:     def history(self) -> tuple[RecoveryDecision, ...]:
+216:         """Return an immutable snapshot of recorded decisions."""
+217:         return tuple(self._history)
+
+METHOD: summary | ASYNC: False
+219:     def summary(self) -> dict[str, int]:
+220:         """Summarize recorded decisions by action."""
+221:         return {
+222:             action.value: sum(
+223:                 decision.action == action.value
+224:                 for decision in self._history
+225:             )
+226:             for action in RecoveryAction
+227:         }
+
+================================================================================
+FILE: serve.py
+================================================================================
+
+CLASS: Agent
+
+METHOD: run_tool | ASYNC: True
+1518:   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+1519:     """Dispatches a tool call by `name` and returns its clipped text output.
+1520: 
+1521:     Args:
+1522:       name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
+1523:         `mcp_find`, `mcp_call`, or a direct MCP tool name).
+1524:       args: Parsed tool arguments dictionary.
+1525: 
+1526:     Returns:
+1527:       The tool output or error string.
+1528:     """
+1529:     await self.session.log(f"{name} {json.dumps(args)[:400]}")
+1530:     try:
+1531:       if name in self.structura_tool_names:
+1532:         return clip(self.structura.dispatch(name, args))
+1533:       if name == "mcp_call":
+1534:         name, args = str(args.get("tool", "")), args.get("arguments") or {}
+1535:         args = json.loads(args) if isinstance(args, str) else args
+1536:         if name not in self.mcp:
+1537:           return f"error: no tool named {name!r}; use mcp_find"
+1538:       if name in self.mcp:
+1539:         server, t = self.mcp[name]
+1540:         return clip(await server.call(t["name"], args))
+1541:       if name == "mcp_find":
+1542:         return self.find_mcp(str(args.get("query", "")))
+1543:       handler = {
+1544:           "bash": self.bash,
+1545:           "read_file": self.read_file,
+1546:           "write_file": self.write_file,
+1547:           "edit_file": self.edit_file,
+1548:       }.get(name)
+1549:       return (
+1550:           clip(await handler(**args))
+1551:           if handler
+1552:           else f"error: there is no tool named {name}"
+1553:       )
+1554:     except taskbridge.TaskError as exc:
+1555:       return f"error: {exc}"
+1556:     except (
+1557:         AttributeError,
+1558:         KeyError,
+1559:         TypeError,
+1560:         ValueError,
+1561:         RuntimeError,
+1562:     ) as exc:
+1563:       return f"error: {type(exc).__name__}: {exc}"

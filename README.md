@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # STRUCTURA AI
 
 **Self-Verifying Autonomous Engineering Agent Harness**
@@ -36,3 +37,7 @@ See `docs/REFERENCE_CUSTOM_OPENAI.md`.
 
 Engineering calculations and outputs require appropriate
 independent verification and professional review.
+=======
+# structura-ai
+AI agent harness for engineering design and verification
+>>>>>>> 8b97ad77f34f82c934e4b7a28fd456cb3a51b1d2
